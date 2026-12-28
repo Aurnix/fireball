@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "spec_version": "0.2",
+  "fcc_compliance_note": "Every normative on-air model weight file MUST be pinned here by exact SHA-256 hash and public source URL per 47 CFR 97.309(a)(4).",
+  "models": {
+    "l4_embedded_0x01": {
+      "status": "pending_phase_1",
+      "codec_id": "0x01",
+      "target": "x6100_armv7_neon",
+      "quantization": "int8_weights_int32_acc_lut_softmax",
+      "max_ram_mb": 8,
+      "max_ms_per_token_a7": 8.0,
+      "source_url": null,
+      "commit": null,
+      "sha256": null
+    },
+    "l4_full_0x04": {
+      "status": "pending_phase_1",
+      "codec_id": "0x04",
+      "target": "pc_pi5_companion",
+      "quantization": "int8_weights_int32_acc_lut_softmax",
+      "source_url": null,
+      "commit": null,
+      "sha256": null
+    },
+    "l2_qrn_denoiser_1dcnn": {
+      "status": "pending_phase_4",
+      "target": "x6100_armv7_neon",
+      "max_params": 60000,
+      "quantization": "int8_depthwise_separable",
+      "sha256": null
+    },
+    "l2_turbo_equalizer_2dcnn": {
+      "status": "pending_phase_4",
+      "target": "x6100_armv7_neon",
+      "max_params": 120000,
+      "quantization": "int8_depthwise_separable",
+      "sha256": null
+    }
+  }
+}
