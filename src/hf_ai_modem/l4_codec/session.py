@@ -21,6 +21,7 @@ class EmbeddedL4Codec:
         tokenizer: ByteBPETokenizer,
         *,
         use_copy_cache: bool = True,
+        use_fast_weights: bool = True,
         hf_dict: bytes | None = None,
     ) -> None:
         if weights.vocab_size != tokenizer.vocab_size:
@@ -30,10 +31,15 @@ class EmbeddedL4Codec:
         self.weights = weights
         self.tokenizer = tokenizer
         self.use_copy_cache = use_copy_cache
+        self.use_fast_weights = use_fast_weights
         self.hf_dict = hf_dict
 
     def _new_model(self) -> HFRWKVInt8Model:
-        return HFRWKVInt8Model(self.weights, use_copy_cache=self.use_copy_cache)
+        return HFRWKVInt8Model(
+            self.weights,
+            use_copy_cache=self.use_copy_cache,
+            use_fast_weights=self.use_fast_weights,
+        )
 
     def encode_raw_stream(self, data: bytes) -> bytes:
         """Encode bytes into an <EOS>-terminated arithmetic bitstream (zero length header)."""
@@ -115,10 +121,15 @@ class QSOContextSession:
         tokenizer: ByteBPETokenizer,
         *,
         use_copy_cache: bool = True,
+        use_fast_weights: bool = True,
         system_preamble: bytes = b"",
     ) -> None:
         self.tokenizer = tokenizer
-        self.model = HFRWKVInt8Model(weights, use_copy_cache=use_copy_cache)
+        self.model = HFRWKVInt8Model(
+            weights,
+            use_copy_cache=use_copy_cache,
+            use_fast_weights=use_fast_weights,
+        )
         self._preamble = system_preamble
         self.reset()
 

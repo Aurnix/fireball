@@ -308,7 +308,10 @@ class HFRWKVInt8Model(IntegerTokenModel):
         *,
         use_copy_cache: bool = True,
         copy_window: int = 1024,
+        use_fast_weights: bool = True,
     ) -> None:
+        from hf_ai_modem.l4_codec.fast_weights import IntegerFastWeights
+
         self.w = weights
         self.vocab_size = weights.vocab_size
         self._head = QuantLinear(
@@ -317,10 +320,16 @@ class HFRWKVInt8Model(IntegerTokenModel):
             bias_q12=weights.head_bias_q12,
         )
         self.copy_cache = IntegerCopyCache(window_tokens=copy_window) if use_copy_cache else None
+        self.fast_weights = (
+            IntegerFastWeights(weights.embed_i8, weights.embed_scale_q16)
+            if use_fast_weights
+            else None
+        )
         self._h_q15: list[np.ndarray] = []
         self._prev_time_q12: list[np.ndarray] = []
         self._prev_chan_q12: list[np.ndarray] = []
         self._cur_logits_q8: np.ndarray = np.zeros(self.vocab_size, dtype=np.int32)
+        self._final_logits_q8: np.ndarray = np.zeros(self.vocab_size, dtype=np.int32)
         self.reset_context()
 
     def _embed_q12(self, token_id: int) -> np.ndarray:
@@ -366,7 +375,17 @@ class HFRWKVInt8Model(IntegerTokenModel):
             x = _clamp_i16(x.astype(np.int32) + y_chan.astype(np.int32))
 
         x_out = _rmsnorm_q12(x, self.w.ln_out_gamma_q12)
+        if self.fast_weights is not None:
+            x_eff = self.fast_weights.transform_hidden(x_out)
+            logits_q8 = self._head.forward_q8(x_eff)
+            return self.fast_weights.apply_logit_deltas(logits_q8)
         return self._head.forward_q8(x_out)
+
+    def _refresh_final_logits(self) -> None:
+        if self.copy_cache is not None:
+            self._final_logits_q8 = self.copy_cache.apply_bias(self._cur_logits_q8)
+        else:
+            self._final_logits_q8 = self._cur_logits_q8
 
     def reset_context(self, seed_tokens: Sequence[int] = ()) -> None:
         d = self.w.d_model
@@ -376,18 +395,21 @@ class HFRWKVInt8Model(IntegerTokenModel):
         self._prev_chan_q12 = [np.zeros(d, dtype=np.int16) for _ in range(nl)]
         if self.copy_cache is not None:
             self.copy_cache.reset()
-        # Initial prior before token 0: bias-only logits (or prime with <BOS>/<EOS>=256)
+        if self.fast_weights is not None:
+            self.fast_weights.reset()
+        # Prime with <BOS>/<EOS>=256
         self._cur_logits_q8 = self._run_step(256)
+        self._refresh_final_logits()
         for tok in seed_tokens:
             self.step(int(tok))
 
     def next_cdf(self) -> list[int]:
-        logits = self._cur_logits_q8
-        if self.copy_cache is not None:
-            logits = self.copy_cache.apply_bias(logits)
-        return logits_q8_to_cdf(logits)
+        return logits_q8_to_cdf(self._final_logits_q8)
 
     def step(self, token_id: int) -> None:
+        if self.fast_weights is not None:
+            self.fast_weights.update(token_id, self._final_logits_q8)
         if self.copy_cache is not None:
             self.copy_cache.step(token_id)
         self._cur_logits_q8 = self._run_step(token_id)
+        self._refresh_final_logits()

@@ -341,10 +341,17 @@ def main() -> None:
     parser.add_argument("--full-corpus", action="store_true", help="Use full 96 MB enwik8 + all stdlib .py + 12 MB HF")
     parser.add_argument("--export-only", action="store_true", help="Skip training, export & bench ckpt")
     parser.add_argument("--skip-download", action="store_true")
+    parser.add_argument("--gpu-mem-frac", type=float, default=0.60, help="Cap VRAM share on shared desktop GPU")
+    parser.add_argument("--gpu-duty", type=float, default=0.65, help="Target GPU duty cycle (<1.0 yields to desktop)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[train] Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(max(0.1, min(0.95, args.gpu_mem_frac)), 0)
+    print(
+        f"[train] Device: {device}"
+        + (f" ({torch.cuda.get_device_name(0)}, mem_cap={args.gpu_mem_frac:.0%}, duty={args.gpu_duty:.0%})" if device.type == "cuda" else "")
+    )
 
     data_dir = ROOT / "data"
     models_dir = ROOT / "models"
@@ -499,12 +506,17 @@ def main() -> None:
             xb = torch.from_numpy(batch[:, :-1]).to(device)
             yb = torch.from_numpy(batch[:, 1:]).to(device)
 
+            t_step0 = time.perf_counter()
             logits = model(xb, qat=use_qat)
             loss = F.cross_entropy(logits.reshape(-1, tok.vocab_size), yb.reshape(-1))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if device.type == "cuda" and 0.05 < args.gpu_duty < 0.99:
+                torch.cuda.synchronize()
+                step_dt = time.perf_counter() - t_step0
+                time.sleep(step_dt * (1.0 - args.gpu_duty) / args.gpu_duty)
 
             if step % 250 == 0 or step == args.steps:
                 val_bpb = _eval_val_bpb()

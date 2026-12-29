@@ -86,7 +86,7 @@ def test_torch_to_int8_parity_and_binary_roundtrip(tmp_path: Path) -> None:
     with torch.no_grad():
         fp_logits = model_fp(torch.tensor([seq], dtype=torch.long))[0].numpy()
 
-    int_model = HFRWKVInt8Model(loaded, use_copy_cache=False)
+    int_model = HFRWKVInt8Model(loaded, use_copy_cache=False, use_fast_weights=False)
     # After reset_context(), int_model has already run step(256)
     int_logits = [int_model._cur_logits_q8.astype(np.float64) / 256.0]
     for tok in seq[1:]:
@@ -176,3 +176,42 @@ def test_pinned_trained_l4_model_manifest_and_compression() -> None:
     assert codec.decode_compact(pkt) == sample
     # Must achieve > 2.5x compression even on a 158-byte single message
     assert len(pkt) < len(sample) / 2.5
+
+
+def test_deterministic_online_fast_weights_roundtrip_and_gain() -> None:
+    """Pure-integer online fast weights stay bit-exact TX<->RX and crush structured/code streams."""
+    root = Path(__file__).resolve().parents[1]
+    w_path = root / "models" / "hf_rwkv_l4_lite.hfrwkv"
+    t_path = root / "models" / "tokenizer_bpe4k.json"
+    if not (w_path.exists() and t_path.exists()):
+        return
+
+    weights = HFRWKVWeightsInt8.load(w_path)
+    tok = ByteBPETokenizer.load(t_path)
+
+    c_static = EmbeddedL4Codec(weights, tok, use_copy_cache=True, use_fast_weights=False)
+    c_fast = EmbeddedL4Codec(weights, tok, use_copy_cache=True, use_fast_weights=True)
+
+    json_stream = b"\n".join(
+        f'{{"ts":{1735420800+i*30},"call":"K6PGV","grid":"CM96","snr_db":{-2.5+0.4*i:.1f},"mcs":2,"vbat":{12.4-0.02*i:.2f},"crc_ok":true}}'.encode()
+        for i in range(14)
+    )
+    pkt_s = c_static.encode_compact(json_stream)
+    pkt_f = c_fast.encode_compact(json_stream)
+    pkt_f2 = c_fast.encode_compact(json_stream)
+
+    assert pkt_f == pkt_f2
+    assert c_fast.decode_compact(pkt_f) == json_stream
+    # Online fast weights must slash >50% off static RWKV+CopyCache on structured telemetry!
+    assert len(pkt_f) < len(pkt_s) * 0.50
+
+    # Also verify stateful multi-turn QSO session stays bit-exact with fast weights warm across turns
+    tx = QSOContextSession(weights, tok, use_fast_weights=True)
+    rx = QSOContextSession(weights, tok, use_fast_weights=True)
+    for turn in (
+        b"K6PGV: CQ DE K6PGV/P CM96 X6100 5W Monterey Bay, over.",
+        b"N6DIV: K6PGV DE N6DIV 589 Santa Cruz, buoy 46042 swell 5ft NW, over.",
+        b"K6PGV: N6DIV DE K6PGV QSL buoy 46042, Breakwater Cove 0800 local 73!",
+    ):
+        wire = tx.encode_turn(turn)
+        assert rx.decode_turn(wire) == turn

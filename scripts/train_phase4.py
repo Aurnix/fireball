@@ -668,10 +668,13 @@ def main() -> None:
     parser.add_argument("--s2-frames", type=int, default=560)
     parser.add_argument("--s2-epochs", type=int, default=36)
     parser.add_argument("--trials", type=int, default=8)
+    parser.add_argument("--gpu-mem-frac", type=float, default=0.60, help="Cap VRAM share on shared desktop GPU")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[phase4] Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(max(0.1, min(0.95, args.gpu_mem_frac)), 0)
+    print(f"[phase4] Device: {device}" + (f" ({torch.cuda.get_device_name(0)}, mem_cap={args.gpu_mem_frac:.0%})" if device.type == "cuda" else ""))
 
     train_pool, test_pool = load_x6100_splits(ROOT / "data" / "x6100_offair")
     models_dir = ROOT / "models"

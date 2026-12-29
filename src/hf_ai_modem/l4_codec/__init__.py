@@ -1,6 +1,7 @@
 """Layer 4: Cross-platform bit-exact deterministic integer semantic codec."""
 
 from .copy_cache import IntegerCopyCache
+from .fast_weights import IntegerFastWeights
 from .framing import DecodedFrame, FrameHeader, decode_frame, encode_frame
 from .range_coder import (
     CDF_BITS,
@@ -26,6 +27,7 @@ __all__ = [
     "IntegerArithmeticDecoder",
     "IntegerArithmeticEncoder",
     "IntegerCopyCache",
+    "IntegerFastWeights",
     "QSOContextSession",
     "counts_to_cdf",
     "decode_frame",
