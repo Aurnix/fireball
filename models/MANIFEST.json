@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
+  "protocol_name": "Fireball",
   "spec_version": "0.2",
+  "release_tag": "v0.2.0",
+  "release_base_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0",
   "fcc_compliance_note": "Every normative on-air model weight file MUST be pinned here by exact SHA-256 hash and public source URL per 47 CFR 97.309(a)(4).",
   "models": {
     "l4_embedded_0x01": {
@@ -10,8 +13,7 @@
       "quantization": "int8_weights_int32_acc_lut_softmax",
       "max_ram_mb": 8,
       "max_ms_per_token_a7": 8.0,
-      "source_url": null,
-      "commit": null,
+      "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/hf_rwkv_l4_lite.hfrwkv",
       "sha256": "d43f452c9023e9ac5aefc8583fa7d49aeddff44e3dddeebb07a2c2e66566e8f2",
       "architecture": "HF-RWKV-INT8 (Token-Shifted RG-LRU + ReLU2 ChannelMix + RMSNorm, v2 Balanced 681MB Corpus)",
       "file": "models/hf_rwkv_l4_lite.hfrwkv",
@@ -27,12 +29,11 @@
       "tokenizer_sha256": "951fbbd4e9071dc60c9fa81eb1f8520286c291dd517c16d4dbe23d004a020d58"
     },
     "l4_full_0x04": {
-      "status": "pending_phase_1",
+      "status": "planned",
       "codec_id": "0x04",
       "target": "pc_pi5_companion",
       "quantization": "int8_weights_int32_acc_lut_softmax",
       "source_url": null,
-      "commit": null,
       "sha256": null
     },
     "l2_qrn_denoiser_1dcnn": {
@@ -40,6 +41,7 @@
       "target": "x6100_armv7_neon",
       "max_params": 60000,
       "quantization": "int8_depthwise_separable",
+      "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/hf_cnn_denoiser.hfcnn",
       "sha256": "f5bd5ca47f78ea7a26ac013ab4c1334a27a8cc4d7a43561fe223b5b5d3fe2329",
       "file": "models/hf_cnn_denoiser.hfcnn",
       "size_bytes": 30052,
@@ -50,6 +52,7 @@
       "target": "x6100_armv7_neon",
       "max_params": 120000,
       "quantization": "int8_depthwise_separable",
+      "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/hf_cnn_equalizer.hfcnn",
       "sha256": "6d737daa98b8c35f6cb01e6b28e978696c80473a1824d0ab057257cdaa5f6200",
       "file": "models/hf_cnn_equalizer.hfcnn",
       "size_bytes": 31996,
@@ -58,6 +61,7 @@
     "l4_zstd_hf_dict_0x03": {
       "status": "trained_verified",
       "codec_id": "0x03",
+      "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/zstd_hf_dict.bin",
       "file": "models/zstd_hf_dict.bin",
       "size_bytes": 32768,
       "sha256": "4ffeeb55ca20ccebc6d439e9bb3389527412e1665cc962fedcd206923ce8ac09"
@@ -66,6 +70,7 @@
       "status": "trained_verified",
       "presets": {
         "prose": {
+          "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/tv_prose.hftv",
           "file": "models/tv_prose.hftv",
           "size_bytes": 564100,
           "r_layer": 12,
@@ -73,6 +78,7 @@
           "sha256": "e71fb34e71b02334ac138deae1612ec6190867fe554422aa84cf32f7e188f6c9"
         },
         "code": {
+          "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/tv_code.hftv",
           "file": "models/tv_code.hftv",
           "size_bytes": 564099,
           "r_layer": 12,
@@ -80,6 +86,7 @@
           "sha256": "c57339c0f6b967025c17005aeb2e28a8b318b0c90f9d9859979651ded9b1993c"
         },
         "hf_winlink": {
+          "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/tv_hf_winlink.hftv",
           "file": "models/tv_hf_winlink.hftv",
           "size_bytes": 564105,
           "r_layer": 12,
@@ -87,6 +94,7 @@
           "sha256": "d368ab1541be2f638830517535a07bf9be04fd4ba84496fcacde1edb706f1c03"
         },
         "json_telem": {
+          "source_url": "https://github.com/Aurnix/fireball/releases/download/v0.2.0/tv_json_telem.hftv",
           "file": "models/tv_json_telem.hftv",
           "size_bytes": 564105,
           "r_layer": 12,

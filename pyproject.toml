@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hf-ai-modem"
-version = "0.2.0-dev0"
-description = "Open-source AI-powered HF ARQ digital modem (UW-SC-FDE + 100 Hz Deep Floor + deterministic integer LLM-AC)"
+name = "fireball-hf"
+version = "0.2.0"
+description = "Fireball: open-source AI-powered HF ARQ digital protocol (UW-SC-FDE + 100 Hz Deep Floor + pure-integer HF-RWKV-INT8)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -13,6 +13,11 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Aurnix/fireball"
+Repository = "https://github.com/Aurnix/fireball"
+Releases = "https://github.com/Aurnix/fireball/releases"
 
 [project.optional-dependencies]
 codec = [

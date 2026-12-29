@@ -1,4 +1,4 @@
-# Project Specification: Open-Source AI-Powered HF Digital Mode (v0.2)
+# Fireball — Open-Source AI-Powered HF Digital Protocol (v0.2)
 
 ## 1. Mission & Objectives
 
