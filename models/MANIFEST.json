@@ -94,6 +94,20 @@
           "sha256": "ca35dbf8bdc2e2a181ce1af2504e160e032d4fa92d3eea66717d66ea8ce006bc"
         }
       }
+    },
+    "l4_embedded_v2_d256": {
+      "status": "trained_verified",
+      "file": "models/hf_rwkv_l4_v2_d256.hfrwkv",
+      "size_bytes": 5106248,
+      "params": 4997376,
+      "d_model": 256,
+      "d_ff": 512,
+      "n_layers": 6,
+      "sha256": "d43f452c9023e9ac5aefc8583fa7d49aeddff44e3dddeebb07a2c2e66566e8f2",
+      "tokenizer_file": "models/tokenizer_bpe4k_v2.json",
+      "tokenizer_sha256": "951fbbd4e9071dc60c9fa81eb1f8520286c291dd517c16d4dbe23d004a020d58",
+      "lut_sha256": "e4f63b08166df6b169a5e94438e20c9f5aed5a96be2c58c5304572683416e61f",
+      "val_bpb": 1.6324
     }
   }
 }
