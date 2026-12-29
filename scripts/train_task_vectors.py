@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -153,71 +154,67 @@ def build_hf_winlink_corpus(target_bytes: int = 5_000_000) -> bytes:
     return b"".join(chunks)
 
 
-def build_json_telem_corpus(target_bytes: int = 4_500_000) -> bytes:
-    """Diverse JSON telemetry, sensor logs, configs, and REST records (disjoint keys from test!)."""
+def build_json_telem_corpus(target_bytes: int = 12_000_000, pure_json_path: Path | None = None) -> bytes:
+    """Compact wire-format JSON: minified real GitHub JSON + diverse multi-schema NDJSON telemetry."""
     rng = random.Random(20261230)
-    nodes = ["wx-north", "buoy-04", "relay-ridge", "solar-hut", "rover-2", "dock-east", "tower-b"]
-    statuses = ["ok", "nominal", "warn", "charging", "idle", "active", "standby"]
     chunks: list[bytes] = []
     total = 0
 
+    # 1. Minify real CommitPackFT JSON objects into compact HF-wire format (no 4-space pretty indent!)
+    if pure_json_path is not None and pure_json_path.exists():
+        raw_docs = pure_json_path.read_bytes()[:28_000_000].split(b"\n\n<|doc|>\n\n")
+        for rd in raw_docs:
+            try:
+                obj = json.loads(rd.decode("utf-8", errors="ignore"))
+                compact = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            except Exception:
+                continue
+            if 40 <= len(compact) <= 6000:
+                chunks.append(compact + b"\n")
+                total += len(compact) + 1
+                if total >= int(target_bytes * 0.45):
+                    break
+
+    # 2. Diverse multi-schema compact NDJSON telemetry (disjoint schemas -> learns compact JSON syntax!)
+    stations = ["W1AW", "K2MTR", "N3PAQ", "W6SFO", "K7SEA", "VE7VAN", "N0DEN", "W4RLY", "K5TEX", "DL1HAM", "JA1YVT"]
+    grids = ["FN42", "CN87", "DM79", "EM10", "FN84", "EL94", "EN36", "DN40", "CM87", "DM12"]
+    modes = ["QPSK", "8PSK", "16APSK", "BPSK", "16FSK", "32FSK", "64QAM"]
+    key_pools = [
+        ("t", "id", "loc", "db", "v", "c", "ok"),
+        ("time", "sta", "qth", "snr", "bat", "tmp", "pass"),
+        ("epoch", "src", "grid", "rssi", "mv", "deg", "valid"),
+        ("seq", "node", "zone", "ebn0", "pwr", "hum", "ack"),
+        ("utc", "rig", "band", "fer", "amp", "baro", "rx"),
+    ]
     while total < target_bytes:
-        kind = rng.random()
-        if kind < 0.45:
-            # Multi-line NDJSON sensor stream (varying schemas so model learns JSON structure, not 1 key!)
-            node = rng.choice(nodes)
-            t0 = rng.randint(1700000000, 1790000000)
-            lines = []
-            for i in range(rng.randint(6, 16)):
-                rec = {
-                    "time": t0 + i * rng.choice([10, 15, 60]),
-                    "node": node,
-                    "lat": round(rng.uniform(25.0, 50.0), 4),
-                    "lon": round(rng.uniform(-125.0, -70.0), 4),
-                    "wind_kt": round(rng.uniform(0.0, 35.0), 1),
-                    "pres_hpa": round(rng.uniform(995.0, 1030.0), 1),
-                    "batt_mv": rng.randint(11800, 13800),
-                    "rssi": rng.randint(-120, -60),
-                    "state": rng.choice(statuses),
-                }
-                lines.append(json.dumps(rec, separators=(",", ":")))
-            b = ("\n".join(lines) + "\n\n").encode("utf-8")
-        elif kind < 0.75:
-            # Pretty-printed nested config / telemetry JSON
-            obj = {
-                "station": rng.choice(["W1AW", "K7SEA", "W6SFO", "N3PAQ", "VE7VAN"]),
-                "band_hz": rng.choice([3580000, 7074000, 10136000, 14074000, 21074000]),
-                "modem": {
-                    "mode": rng.choice(["scfde", "deep16", "deep32", "ardop"]),
-                    "bw_hz": rng.choice([100, 500, 2400, 2700]),
-                    "tx_dbm": rng.choice([30, 37, 40, 47]),
-                    "arq_retries": rng.randint(0, 4),
-                    "crc_pass": rng.random() > 0.1,
-                },
-                "sensors": [
-                    {"id": k, "val": round(rng.uniform(-20.0, 95.0), 2), "ok": True}
-                    for k in range(rng.randint(2, 5))
-                ],
+        sta = rng.choice(stations)
+        grid = rng.choice(grids)
+        t0 = rng.randint(1700000000, 1790000000)
+        step_s = rng.choice([5, 10, 15, 30, 60, 120])
+        kp = rng.choice(key_pools)
+        snr0 = rng.uniform(-18.0, 22.0)
+        v0 = rng.uniform(11.4, 14.2)
+        c0 = rng.uniform(-5.0, 48.0)
+        n_rows = rng.randint(8, 22)
+        lines = []
+        for i in range(n_rows):
+            rec = {
+                kp[0]: t0 + i * step_s,
+                kp[1]: sta,
+                kp[2]: grid,
+                kp[3]: round(snr0 + rng.uniform(-0.8, 0.8) + 0.2 * i, 1),
+                "mode": rng.choice(modes),
+                kp[4]: round(v0 - 0.01 * i, 2),
+                kp[5]: round(c0 + 0.15 * i, 1),
+                kp[6]: rng.random() > 0.08,
             }
-            b = (json.dumps(obj, indent=2) + "\n\n").encode("utf-8")
-        else:
-            # Compact JSON event log
-            lines = []
-            seq = rng.randint(100, 9000)
-            for k in range(rng.randint(5, 12)):
-                ev = {
-                    "seq": seq + k,
-                    "lvl": rng.choice(["INFO", "DEBUG", "WARN"]),
-                    "mod": rng.choice(["phy", "ldpc", "harq", "codec", "rig"]),
-                    "fer": round(rng.uniform(0.0, 0.25), 3),
-                    "bps": rng.randint(50, 7200),
-                    "ok": rng.random() > 0.15,
-                }
-                lines.append(json.dumps(ev, separators=(",", ":")))
-            b = ("\n".join(lines) + "\n\n").encode("utf-8")
-        chunks.append(b)
-        total += len(b)
-    return b"".join(chunks)
+            lines.append(json.dumps(rec, separators=(",", ":")))
+        block = ("\n".join(lines) + "\n\n").encode("utf-8")
+        chunks.append(block)
+        total += len(block)
+
+    rng.shuffle(chunks)
+    return b"".join(chunks)[:target_bytes]
 
 
 def fine_tune_domain(
@@ -263,12 +260,12 @@ def fine_tune_domain(
     best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     t0 = time.time()
-    warmup = max(20, steps // 12)
-    qat_start = int(steps * 0.80)
+    warmup = max(20, steps // 10)
     model.train()
 
     for step in range(1, steps + 1):
-        use_qat = step >= qat_start
+        # Keep QAT active throughout specialist tuning so deltas stay inside INT8 valleys!
+        use_qat = True
         if step <= warmup:
             cur_lr = lr * step / warmup
         else:
@@ -313,12 +310,13 @@ def fine_tune_domain(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train & benchmark pure-INT8 Domain Task Vectors")
-    parser.add_argument("--steps", type=int, default=480)
+    parser.add_argument("--steps", type=int, default=360)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seq-len", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=3.5e-4)
-    parser.add_argument("--r-layer", type=int, default=8)
-    parser.add_argument("--r-embed", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=1.0e-4)
+    parser.add_argument("--r-layer", type=int, default=12)
+    parser.add_argument("--r-embed", type=int, default=24)
+    parser.add_argument("--only", nargs="*", default=None, help="Optional subset of domain names to retrain")
     parser.add_argument("--gpu-mem-frac", type=float, default=0.55)
     parser.add_argument("--gpu-duty", type=float, default=0.60)
     args = parser.parse_args()
@@ -345,22 +343,63 @@ def main() -> None:
     ).eval()
     base_model.load_state_dict(base_sd)
 
-    # 1. Build/load 4 strictly domain-isolated corpora
-    enwik_path = data_dir / "enwik8"
-    enwik_prose = clean_enwik_prose(enwik_path.read_bytes()[:35_000_000]) if enwik_path.exists() else b""
+    # 1. Build/load 4 strictly domain-isolated corpora (preferring pure AurnixNAS domain slices!)
+    bal_dir = data_dir / "balanced_v2"
+    sep_b = b"\n\n<|doc|>\n\n"
+    if (bal_dir / "prose.txt").exists():
+        print("[tv] Loading clean domain buckets from AurnixNAS balanced_v2 corpus...")
+        prose_bytes = (bal_dir / "prose.txt").read_bytes()[:35_000_000].replace(sep_b, b"\n\n")
+        if (bal_dir / "pure_python.txt").exists():
+            code_bytes = (
+                (bal_dir / "pure_python.txt").read_bytes()[:18_000_000].replace(sep_b, b"\n\n")
+                + harvest_python_code(max_bytes=10_000_000)
+            )
+        else:
+            code_bytes = (bal_dir / "code_json.txt").read_bytes()[:20_000_000].replace(sep_b, b"\n\n")
+        hf_bytes = (
+            (bal_dir / "noaa_hf.txt").read_bytes()[:14_000_000].replace(sep_b, b"\n\n")
+            + (bal_dir / "email.txt").read_bytes()[:12_000_000].replace(sep_b, b"\n\n")
+            + (bal_dir / "ham_tech_qa.txt").read_bytes()[:6_000_000].replace(sep_b, b"\n\n")
+        )
+        json_bytes = build_json_telem_corpus(
+            target_bytes=14_000_000,
+            pure_json_path=(bal_dir / "pure_json.txt") if (bal_dir / "pure_json.txt").exists() else None,
+        )
+    else:
+        enwik_path = data_dir / "enwik8"
+        prose_bytes = clean_enwik_prose(enwik_path.read_bytes()[:35_000_000]) if enwik_path.exists() else b""
+        code_bytes = harvest_python_code(max_bytes=12_000_000)
+        hf_bytes = build_hf_winlink_corpus(target_bytes=5_000_000)
+        json_bytes = build_json_telem_corpus(target_bytes=8_000_000)
+
     domains: dict[str, bytes] = {
-        "prose": enwik_prose,
-        "code": harvest_python_code(max_bytes=12_000_000),
-        "hf_winlink": build_hf_winlink_corpus(target_bytes=5_000_000),
-        "json_telem": build_json_telem_corpus(target_bytes=4_500_000),
+        "prose": prose_bytes,
+        "code": code_bytes,
+        "hf_winlink": hf_bytes,
+        "json_telem": json_bytes,
     }
 
     tvs: dict[str, TaskVectorInt8] = {}
     tv_manifest: dict[str, dict] = {}
+    tok_tag = f"v2c_d{base_weights.d_model}"
 
     for dname, raw_bytes in domains.items():
-        cache_tr = data_dir / f"tv_tok_{dname}_tr.npy"
-        cache_va = data_dir / f"tv_tok_{dname}_va.npy"
+        tv_path = models_dir / f"tv_{dname}.hftv"
+        if args.only and dname not in args.only and tv_path.exists():
+            tv = TaskVectorInt8.load(tv_path)
+            sha = hashlib.sha256(tv_path.read_bytes()).hexdigest()
+            tvs[dname] = tv
+            tv_manifest[dname] = {
+                "file": f"models/tv_{dname}.hftv",
+                "size_bytes": tv_path.stat().st_size,
+                "r_layer": tv.r_layer,
+                "r_embed": tv.r_embed,
+                "sha256": sha,
+            }
+            print(f"[reuse] Loaded existing {tv_path.name} ({tv_path.stat().st_size/1024:.1f} KB)")
+            continue
+        cache_tr = data_dir / f"tv_{tok_tag}_tok_{dname}_tr.npy"
+        cache_va = data_dir / f"tv_{tok_tag}_tok_{dname}_va.npy"
         if cache_tr.exists() and cache_va.exists():
             tr_ids = np.load(cache_tr)
             va_ids = np.load(cache_va)
