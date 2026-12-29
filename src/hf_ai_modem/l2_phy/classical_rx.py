@@ -46,6 +46,13 @@ class RXDiagnostics:
     payload_start_sample: float
     est_eff_noise_var: float
     eq_symbols: np.ndarray
+    # Cached per-block state enabling zero-re-sync Soft-IC Turbo Equalization & 2D-CNN Stage 2
+    rx_blocks: np.ndarray | None = None        # (n_blocks, 96) complex64
+    rx_data_syms: np.ndarray | None = None     # (n_blocks * 84,) complex64
+    h_freqs: np.ndarray | None = None          # (n_blocks, 96) complex64
+    h_time_grid: np.ndarray | None = None      # (n_blocks, 8) complex64
+    noise_psd_96: np.ndarray | None = None     # (96,) float64
+    eff_nv_blocks: np.ndarray | None = None    # (n_blocks,) float32
 
 
 def cauchy_qrn_blanker(
@@ -296,10 +303,17 @@ def rx_demod_scfde_burst(
     enable_cauchy_blanker: bool = True,
     enable_noise_whitening: bool = True,
     known_noise_var: float | None = None,
+    denoiser=None,
+    equalizer=None,
 ) -> tuple[np.ndarray, RXDiagnostics]:
-    """Full classical UW-SC-FDE receiver: Blanker -> MF -> Sync -> SFO/CFO -> Whitened FDE -> LLRs."""
-    # 1. Stage 0a: Cauchy heavy-tail impulse blanker
-    iq = cauchy_qrn_blanker(rx_iq) if enable_cauchy_blanker else rx_iq.astype(np.complex64, copy=False)
+    """Full UW-SC-FDE receiver with pluggable Phase 4 Stage 1 (1D-CNN) & Stage 2 (2D-CNN)."""
+    # 1. Stage 0a / Stage 1: Neural 1D-CNN QRN/QRM exciser OR classical Cauchy blanker
+    if denoiser is not None:
+        iq = denoiser.denoise(rx_iq)
+    elif enable_cauchy_blanker:
+        iq = cauchy_qrn_blanker(rx_iq)
+    else:
+        iq = rx_iq.astype(np.complex64, copy=False)
 
     # 2. Estimate pre-burst noise+QRM PSD before matched filtering (quiet lead samples)
     lead_n = min(len(iq) // 10, 24 * sps)
@@ -432,55 +446,78 @@ def rx_demod_scfde_burst(
 
     # 8. Block-by-block Noise-Whitened MMSE FDE (interpolating leading & trailing UW channel!)
     eq_data_list: list[np.ndarray] = []
+    rx_data_list: list[np.ndarray] = []
+    rx_blk_arr = np.empty((n_blocks, SCFDE_BLOCK_SYMS), dtype=np.complex64)
+    h_freq_arr = np.empty((n_blocks, SCFDE_BLOCK_SYMS), dtype=np.complex64)
+    h_time_arr = np.empty((n_blocks, SCFDE_UW_PILOT_SYMS), dtype=np.complex64)
     eff_nv_list: list[float] = []
 
     for b in range(n_blocks):
         off = b * SCFDE_BLOCK_SYMS
-        # Circular block: [Data_84 | Trailing_UW_12] has exact circular convolution because
-        # Leading_UW_12 sits immediately before Data_84!
         rx_blk = rx_syms[off + SCFDE_UW_SYMS : off + SCFDE_UW_SYMS + SCFDE_BLOCK_SYMS]
+        rx_blk_arr[b] = rx_blk
+        rx_data_list.append(rx_blk[:SCFDE_DATA_SYMS])
 
         # Mid-block channel impulse response (interpolated between leading & trailing UW)
         h_mid = 0.5 * (h_list[b] + h_list[b + 1])
-        # Noise-aware sparse delay-domain denoising: zero taps buried in pilot noise floor
         pk_h = float(np.max(np.abs(h_mid)))
         tap_noise_std = float(np.sqrt(scalar_nv / (SCFDE_UW_PILOT_SYMS * 3.0)))
         tap_thresh = max(0.10 * pk_h, min(0.45 * pk_h, 1.8 * tap_noise_std))
         if pk_h > 0:
             h_mid = np.where(np.abs(h_mid) >= tap_thresh, h_mid, 0.0).astype(np.complex64)
+        h_time_arr[b] = h_mid
 
-        # CRITICAL circular-lag mapping from 8-pt UW IFFT to 96-pt FDE:
-        #   h_mid[0:5] -> causal delays 0..+4 symbols (0..+2.08 ms) at h_pad[0:5]
-        #   h_mid[5:8] -> pre-cursor delays -3..-1 symbols (when sync locks onto Path 1!) at h_pad[-3:]
         h_pad = np.zeros(SCFDE_BLOCK_SYMS, dtype=np.complex64)
         h_pad[:5] = h_mid[:5]
         h_pad[-3:] = h_mid[5:8]
         h_freq = np.fft.fft(h_pad)
+        h_freq_arr[b] = h_freq
 
         eq_blk = noise_whitened_mmse_fde(rx_blk, h_freq, noise_psd_96)
 
-        # Unbias MMSE gain + remove tiny residual common phase error using the equalized trailing UW!
         h2 = (np.abs(h_freq) ** 2).astype(np.float64)
         denom = h2 + np.maximum(noise_psd_96, 1e-9)
         mu_mmse = max(float(np.mean(h2 / denom)), 0.05)
         eq_blk = (eq_blk / np.float32(mu_mmse)).astype(np.complex64)
 
-        # Fine phase lock from equalized trailing UW vs known uw_ref12
         eq_uw = eq_blk[SCFDE_DATA_SYMS:]
         cpe = np.vdot(uw_ref12, eq_uw)
         if abs(cpe) > 1e-6:
-            eq_blk = (eq_blk * np.exp(-1j * np.angle(cpe))).astype(np.complex64)
+            rot_cpe = np.exp(-1j * np.angle(cpe)).astype(np.complex64)
+            eq_blk = (eq_blk * rot_cpe).astype(np.complex64)
+            # Absorb CPE into stored h_freq so Soft-IC turbo iterations stay phase-locked!
+            h_freq_arr[b] = (h_freq * np.conj(rot_cpe)).astype(np.complex64)
 
         eq_data_list.append(eq_blk[:SCFDE_DATA_SYMS])
-
-        # Exact post-MMSE SINR -> effective noise variance for calibrated LLR scaling
         sinr = mu_mmse / max(1.0 - mu_mmse, 1e-4)
         eff_nv_list.append(max(1.0 / max(sinr, 1e-3), 1e-3))
 
     eq_symbols = np.concatenate(eq_data_list).astype(np.complex64)
-    # Use block-local or mean effective noise variance for calibrated LLRs
-    mean_eff_nv = float(np.median(eff_nv_list)) if eff_nv_list else scalar_nv
-    llrs = demap_symbols_to_llrs(eq_symbols, modulation, mean_eff_nv, num_bits=n_coded_bits)
+    rx_data_syms = np.concatenate(rx_data_list).astype(np.complex64)
+    eff_nv_blocks = np.array(eff_nv_list, dtype=np.float32)
+    mean_eff_nv = float(np.median(eff_nv_blocks)) if len(eff_nv_blocks) else scalar_nv
+    # Demap continuously across all blocks (preserving pi/4-QPSK & pi/2-BPSK phase index!)
+    # while scaling each block by its own local effective noise variance.
+    nv_per_sym = np.repeat(eff_nv_blocks, SCFDE_DATA_SYMS)
+    llrs = demap_symbols_to_llrs(eq_symbols, modulation, nv_per_sym, num_bits=n_coded_bits)
+
+    mod_low = modulation.lower()
+    if equalizer is not None and mod_low not in ("pi/2-bpsk-walsh4", "pi/2-bpsk-rep2"):
+        from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol
+
+        m_bits = bits_per_constellation_symbol(modulation)
+        if m_bits <= 4:
+            llrs = equalizer.refine_llrs(
+                eq_symbols,
+                rx_data_syms,
+                h_time_arr,
+                eff_nv_blocks,
+                llrs,
+                n_blocks=n_blocks,
+                m_bits=m_bits,
+                n_coded_bits=n_coded_bits,
+                prior_llrs=None,
+            )
 
     diag = RXDiagnostics(
         cfo_est_hz=total_cfo_hz,
@@ -488,5 +525,11 @@ def rx_demod_scfde_burst(
         payload_start_sample=payload_start,
         est_eff_noise_var=mean_eff_nv,
         eq_symbols=eq_symbols,
+        rx_blocks=rx_blk_arr,
+        rx_data_syms=rx_data_syms,
+        h_freqs=h_freq_arr,
+        h_time_grid=h_time_arr,
+        noise_psd_96=noise_psd_96,
+        eff_nv_blocks=eff_nv_blocks,
     )
     return llrs, diag

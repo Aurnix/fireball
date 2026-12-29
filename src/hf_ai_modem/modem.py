@@ -142,11 +142,15 @@ def run_scfde_ir_harq_loopback(
     clip_papr_db: float | None = None,
     enable_cauchy_blanker: bool = True,
     enable_noise_whitening: bool = True,
+    denoiser=None,
+    equalizer=None,
+    turbo_iters: int = 0,
 ) -> FrameDecodeResult:
-    """Transmit & decode one UW-SC-FDE subframe with real Incremental Redundancy HARQ (RV0..RV3).
+    """Transmit & decode one UW-SC-FDE subframe with IR-HARQ + optional Phase 4 Neural/Turbo RX."""
+    from hf_ai_modem.constants import SCFDE_DATA_SYMS
+    from hf_ai_modem.l2_phy.cnn_equalizer import soft_expected_symbols, soft_ic_mmse_turbo_block
+    from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol, demap_symbols_to_llrs
 
-    `channel_fn(tx_iq, rv)` must return `(rx_iq, known_noise_var_or_None)`.
-    """
     m = MCS_TABLE[mcs_id]
     ldpc = make_ldpc_for_mcs(mcs_id, blocks_per_codeword=blocks_per_codeword)
     info_bits = _pack_with_crc32(payload, ldpc.k_bits)
@@ -155,6 +159,7 @@ def run_scfde_ir_harq_loopback(
     last_diag: RXDiagnostics | None = None
     last_papr = 0.0
     last_oob = -99.0
+    is_spread = m.modulation.lower() in ("pi/2-bpsk-walsh4", "pi/2-bpsk-rep2")
 
     for rv in range(max_rvs):
         coded = ldpc.encode(info_bits, rv=rv)
@@ -171,12 +176,18 @@ def run_scfde_ir_harq_loopback(
             enable_cauchy_blanker=enable_cauchy_blanker,
             enable_noise_whitening=enable_noise_whitening,
             known_noise_var=nvar,
+            denoiser=denoiser,
+            equalizer=equalizer,
         )
         last_diag = diag
 
-        # True IR-HARQ soft LLR combining on the mother graph (Rule #3: never discard!)
-        mother_llr_buf += ldpc.map_rx_llrs_to_mother(rx_llrs, rv=rv)
-        dec_info, ok_bp = ldpc.decode_mother(mother_llr_buf, max_iter=40, damping=0.75)
+        prev_mother = mother_llr_buf.copy()
+        cur_mother_rv = ldpc.map_rx_llrs_to_mother(rx_llrs, rv=rv)
+        mother_llr_buf = prev_mother + cur_mother_rv
+
+        dec_info, ok_bp, ext_mother = ldpc.decode_mother(
+            mother_llr_buf, max_iter=40, damping=0.75, return_extrinsic=True
+        )
         dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
         if ok_crc:
             return FrameDecodeResult(
@@ -188,6 +199,71 @@ def run_scfde_ir_harq_loopback(
                 oob_imd_dbc=last_oob,
                 diag=last_diag,
             )
+
+        # Phase 4 Turbo Equalization loop (BICM-ID): feed LDPC extrinsic LLRs back into
+        # Soft-ISI Cancellation MMSE + Stage 2 2D-CNN on CRC failure!
+        if turbo_iters > 0 and (not is_spread) and diag.rx_blocks is not None:
+            m_bits = bits_per_constellation_symbol(m.modulation)
+            n_blocks = meta["n_blocks"]
+            n_syms = n_blocks * SCFDE_DATA_SYMS
+            rv_idx = ldpc.rv_indices(rv)
+
+            for _t in range(turbo_iters):
+                ext_tx = np.clip(ext_mother[rv_idx] * np.float32(0.5), -6.0, 6.0)
+                s_mean, s_var = soft_expected_symbols(ext_tx, m.modulation, n_syms)
+                s_mean_2d = s_mean.reshape(n_blocks, SCFDE_DATA_SYMS)
+                s_var_2d = s_var.reshape(n_blocks, SCFDE_DATA_SYMS)
+
+                eq_sic_list = []
+                nv_sic_arr = np.empty(n_blocks, dtype=np.float32)
+                for b in range(n_blocks):
+                    s_ext, eff_nv = soft_ic_mmse_turbo_block(
+                        diag.rx_blocks[b],
+                        diag.h_freqs[b],
+                        diag.noise_psd_96,
+                        s_mean_2d[b],
+                        s_var_2d[b],
+                    )
+                    eq_sic_list.append(s_ext)
+                    nv_sic_arr[b] = eff_nv
+
+                eq_sic_flat = np.concatenate(eq_sic_list).astype(np.complex64)
+                sic_llrs = demap_symbols_to_llrs(
+                    eq_sic_flat,
+                    m.modulation,
+                    np.repeat(nv_sic_arr, SCFDE_DATA_SYMS),
+                    num_bits=meta["n_coded_bits"],
+                )
+                if equalizer is not None and m_bits <= 4:
+                    sic_llrs = equalizer.refine_llrs(
+                        eq_sic_flat,
+                        diag.rx_data_syms,
+                        diag.h_time_grid,
+                        nv_sic_arr,
+                        sic_llrs,
+                        n_blocks=n_blocks,
+                        m_bits=m_bits,
+                        n_coded_bits=meta["n_coded_bits"],
+                        prior_llrs=ext_tx,
+                    )
+
+                # Damped turbo LLR update prevents divergence on deep-fade subframes
+                blended_llrs = (np.float32(0.70) * sic_llrs + np.float32(0.30) * rx_llrs).astype(np.float32)
+                mother_llr_buf = prev_mother + ldpc.map_rx_llrs_to_mother(blended_llrs, rv=rv)
+                dec_info, ok_bp, ext_mother = ldpc.decode_mother(
+                    mother_llr_buf, max_iter=40, damping=0.75, return_extrinsic=True
+                )
+                dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
+                if ok_crc:
+                    return FrameDecodeResult(
+                        ok=True,
+                        payload=dec_pay,
+                        rv_used=rv + 1,
+                        slots_used=rv + 1,
+                        papr_db=last_papr,
+                        oob_imd_dbc=last_oob,
+                        diag=last_diag,
+                    )
 
     return FrameDecodeResult(
         ok=False,

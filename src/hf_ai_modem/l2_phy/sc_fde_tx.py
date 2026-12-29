@@ -204,21 +204,24 @@ def map_bits_to_symbols(bits: np.ndarray, modulation: str) -> np.ndarray:
 def demap_symbols_to_llrs(
     symbols: np.ndarray,
     modulation: str,
-    noise_var: float,
+    noise_var: float | np.ndarray,
     *,
     num_bits: int | None = None,
 ) -> np.ndarray:
-    """Calibrated max-log soft LLR demapper (+LLR => bit 0) for all PSK/APSK + spread modes."""
+    """Calibrated max-log soft LLR demapper (+LLR => bit 0) for all PSK/APSK + spread modes.
+
+    `noise_var` may be a scalar or a 1D per-symbol array matching `len(symbols)`.
+    """
     key = modulation.lower()
-    nv = max(float(noise_var), 1e-4)
+    nv_arr = np.maximum(np.asarray(noise_var, dtype=np.float64), 1e-4)
 
     if key == "pi/2-bpsk-walsh4":
         derot = symbols * np.exp(-1j * (np.pi / 2.0) * np.arange(len(symbols)))
         n_bits = len(derot) // 4
         chips = derot[: n_bits * 4].reshape(n_bits, 4)
-        # Correlate with normalized Walsh-4 code: SNR scales 4x
-        corr = np.real(chips @ (WALSH4_CODE * 2.0))  # +/- 4 on clean unit symbols
-        llrs = (2.0 * corr / nv).astype(np.float32)
+        corr = np.real(chips @ (WALSH4_CODE * 2.0))
+        nv_s = float(np.mean(nv_arr))
+        llrs = (2.0 * corr / nv_s).astype(np.float32)
         return llrs[:num_bits] if num_bits is not None else llrs
 
     if key == "pi/2-bpsk-rep2":
@@ -226,7 +229,8 @@ def demap_symbols_to_llrs(
         n_bits = len(derot) // 2
         pairs = derot[: n_bits * 2].reshape(n_bits, 2)
         corr = np.real(np.sum(pairs, axis=1))
-        llrs = (2.0 * corr / nv).astype(np.float32)
+        nv_s = float(np.mean(nv_arr))
+        llrs = (2.0 * corr / nv_s).astype(np.float32)
         return llrs[:num_bits] if num_bits is not None else llrs
 
     y = symbols.astype(np.complex64, copy=False)
@@ -238,19 +242,17 @@ def demap_symbols_to_llrs(
     pts = apsk_constellation(modulation)
     m = len(pts)
     m_bits = int(round(np.log2(m)))
-    # Squared Euclidean distance matrix: (N_sym, M)
     d2 = np.abs(y[:, None] - pts[None, :]) ** 2
     llrs = np.empty((len(y), m_bits), dtype=np.float32)
     labels = np.arange(m, dtype=np.int32)
+    nv_col = nv_arr if nv_arr.ndim == 1 else np.full(len(y), float(nv_arr), dtype=np.float64)
     for bp in range(m_bits):
         shift = m_bits - 1 - bp
         mask0 = ((labels >> shift) & 1) == 0
         mask1 = ~mask0
-        # Exact max-log LLR for complex circular Gaussian noise E[|n|^2] = nv (sigma_1d^2 = nv/2):
-        # log P(y|s0)/P(y|s1) = (d1^2 - d0^2) / nv
         d0_min = np.min(d2[:, mask0], axis=1)
         d1_min = np.min(d2[:, mask1], axis=1)
-        llrs[:, bp] = ((d1_min - d0_min) / nv).astype(np.float32)
+        llrs[:, bp] = ((d1_min - d0_min) / nv_col).astype(np.float32)
 
     flat = np.clip(llrs.reshape(-1), -35.0, 35.0)
     return flat[:num_bits] if num_bits is not None else flat
