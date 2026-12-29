@@ -25,16 +25,19 @@ from hf_ai_modem.constants import (
     SCFDE_2400_FS_SYM,
     SCFDE_BLOCK_SYMS,
     SCFDE_DATA_SYMS,
+    SCFDE_PROFILES,
     SCFDE_RRC_ALPHA,
     SCFDE_UW_GUARD_SYMS,
     SCFDE_UW_PILOT_SYMS,
     SCFDE_UW_SYMS,
+    SCFDEProfile,
 )
 from hf_ai_modem.l2_phy.sc_fde_tx import (
     _preamble_half_seq,
     chu_unique_word,
     cp_chu_unique_word,
     demap_symbols_to_llrs,
+    resolve_scfde_profile,
     rrc_taps,
 )
 
@@ -91,17 +94,22 @@ def noise_whitened_mmse_fde(
     return np.fft.ifft(y_f * w_f).astype(np.complex64)
 
 
-def _notch_cw_for_sync(iq: np.ndarray, *, fs_hz: int = BASEBAND_FS_HZ) -> np.ndarray:
+def _notch_cw_for_sync(
+    iq: np.ndarray,
+    *,
+    fs_hz: int = BASEBAND_FS_HZ,
+    inband_half_hz: float = 1150.0,
+) -> np.ndarray:
     """Clip narrowband CW/carrier QRM spikes in frequency domain on the sync branch only.
 
-    Computes median magnitude strictly over IN-BAND bins (|f| <= 1150 Hz) so 5x
-    oversampled out-of-band zeros never bias the threshold.
+    Computes median magnitude strictly over IN-BAND bins so oversampled out-of-band zeros
+    never bias the threshold.
     """
     n = len(iq)
     nfft = 1 << int(np.ceil(np.log2(n)))
     X = np.fft.fft(iq.astype(np.complex128), n=nfft)
     freqs = np.abs(np.fft.fftfreq(nfft, d=1.0 / fs_hz))
-    inband = freqs <= 1150.0
+    inband = freqs <= inband_half_hz
     mag = np.abs(X)
     med = float(np.median(mag[inband]))
     if med <= 1e-12:
@@ -119,17 +127,18 @@ def _sync_preamble_sc(
     sps: int = 5,
     fs_hz: int = BASEBAND_FS_HZ,
     half_len: int = 64,
+    inband_half_hz: float = 1150.0,
     max_search_samples: int | None = None,
 ) -> tuple[float, float]:
-    """Schmidl-Cox coarse timing + CFO followed by PN-Chu-64 matched-filter fine timing.
+    """Schmidl-Cox coarse timing + CFO followed by PN-Chu matched-filter fine timing.
 
     Returns `(payload_start_sample, cfo_hz)` where `payload_start_sample` is the
     fractional sample index of the FIRST symbol of Block 0's Unique Word.
     """
-    sync_iq = _notch_cw_for_sync(mf_iq)
-    L = half_len * sps  # 320 samples (33.33 ms)
+    sync_iq = _notch_cw_for_sync(mf_iq, fs_hz=fs_hz, inband_half_hz=inband_half_hz)
+    L = half_len * sps
     n_avail = len(sync_iq)
-    # Preamble lives near the start of the burst; search first 2*L + 400*sps samples max
+    # Preamble lives near the start of the burst; search first 200*sps samples max
     search_end = min(n_avail - 2 * L - 1, max_search_samples or min(n_avail - 2 * L - 1, 200 * sps))
     if search_end <= 0:
         raise ValueError("RX buffer too short for preamble sync")
@@ -150,11 +159,11 @@ def _sync_preamble_sc(
     energy_gate = R > (0.15 * float(np.max(R)))
     d_coarse = int(np.argmax(np.where(energy_gate, metric, -1.0)))
 
-    # Coarse fractional CFO from angle of P(d_coarse) (period = fs / L = 30.0 Hz)
+    # Coarse fractional CFO from angle of P(d_coarse)
     cfo_sc = float(np.angle(P[d_coarse]) * fs_hz / (2.0 * np.pi * L))
-    cfo_period = fs_hz / L  # 30.0 Hz unambiguous alias spacing
+    cfo_period = fs_hz / L  # 30.0 Hz (2400), 37.5 Hz (2700), 12.5 Hz (500)
 
-    # Fine timing + wide unambiguous CFO refinement (+/- 75 Hz) against PN-Chu-64
+    # Fine timing + wide unambiguous CFO refinement (+/- 75 Hz) against PN-Chu
     pn_chu = _preamble_half_seq(half_len)
     ref = np.zeros(2 * L, dtype=np.complex128)
     ref[0:L:sps] = pn_chu
@@ -169,7 +178,8 @@ def _sync_preamble_sc(
     best_cfo = cfo_sc
     best_off = d_coarse - win_lo
 
-    for k_alias in range(-3, 4):
+    max_k = max(3, int(np.ceil(75.0 / max(cfo_period, 1.0))))
+    for k_alias in range(-max_k, max_k + 1):
         cand_cfo = cfo_sc + k_alias * cfo_period
         derot = seg * np.exp(-1j * 2.0 * np.pi * cand_cfo * t_seg)
         corr = np.abs(np.correlate(derot, ref, mode="valid"))
@@ -228,12 +238,18 @@ def _sync_preamble_sc(
     return payload_start, fine_best_cfo
 
 
-def _estimate_uw_channel_8tap(rx_uw12: np.ndarray, chu8_fft: np.ndarray) -> np.ndarray:
-    """Exact zero-ISI 8-tap channel impulse response from the clean tail of a 12-sym CP-Chu UW."""
-    clean_pilot = rx_uw12[SCFDE_UW_GUARD_SYMS : SCFDE_UW_GUARD_SYMS + SCFDE_UW_PILOT_SYMS]
-    H8 = np.fft.fft(clean_pilot) / chu8_fft
-    h8 = np.fft.ifft(H8)
-    return h8.astype(np.complex64)
+def _estimate_uw_channel_ntap(
+    rx_uw: np.ndarray,
+    chu_fft: np.ndarray,
+    *,
+    guard_syms: int = SCFDE_UW_GUARD_SYMS,
+    pilot_syms: int = SCFDE_UW_PILOT_SYMS,
+) -> np.ndarray:
+    """Exact zero-ISI N-tap channel impulse response from the clean tail of a CP-Chu UW."""
+    clean_pilot = rx_uw[guard_syms : guard_syms + pilot_syms]
+    Hn = np.fft.fft(clean_pilot) / chu_fft
+    hn = np.fft.ifft(Hn)
+    return hn.astype(np.complex64)
 
 
 def _estimate_sfo_and_residual_cfo(
@@ -243,6 +259,9 @@ def _estimate_sfo_and_residual_cfo(
     *,
     sps: int = 5,
     fs_hz: int = BASEBAND_FS_HZ,
+    block_syms: int = SCFDE_BLOCK_SYMS,
+    uw_guard_syms: int = SCFDE_UW_GUARD_SYMS,
+    uw_pilot_syms: int = SCFDE_UW_PILOT_SYMS,
 ) -> tuple[float, float]:
     """Track sample-clock offset (ppm) and residual CFO (Hz) from UW correlation.
 
@@ -253,11 +272,11 @@ def _estimate_sfo_and_residual_cfo(
     if n_blocks < 4:
         return 0.0, 0.0
 
-    chu8 = chu_unique_word(SCFDE_UW_PILOT_SYMS)
-    ref = np.zeros(SCFDE_UW_PILOT_SYMS * sps, dtype=np.complex128)
-    ref[::sps] = chu8
-    block_samp = SCFDE_BLOCK_SYMS * sps
-    pilot_off = SCFDE_UW_GUARD_SYMS * sps
+    chu_p = chu_unique_word(uw_pilot_syms)
+    ref = np.zeros(uw_pilot_syms * sps, dtype=np.complex128)
+    ref[::sps] = chu_p
+    block_samp = block_syms * sps
+    pilot_off = uw_guard_syms * sps
 
     # Use every UW boundary (not a sparse subsample) for maximum SFO precision
     sample_indices = np.arange(0, n_blocks + 1, dtype=int)
@@ -298,8 +317,13 @@ def _estimate_sfo_and_residual_cfo(
     slope, intercept = np.polyfit(t_arr, dt_arr, 1)
     fit_err = dt_arr - (slope * t_arr + intercept)
     rms_err = float(np.sqrt(np.mean(fit_err * fit_err)))
-    # Only apply SFO resampling when UW timing points lie cleanly on a line (not multipath jumping)
-    sfo_ppm = (-float(slope) * 1e6) if rms_err < 0.85 else 0.0
+    # Require BOTH tight linearity (not multipath jumping) AND statistically significant drift
+    # (|t-stat| > 3.5 and > 0.25 samples end-to-end) so short-UW jitter never injects fake SFO into 256-QAM!
+    t_var = float(np.sum((t_arr - np.mean(t_arr)) ** 2))
+    se_slope = rms_err / max(np.sqrt(t_var), 1e-12)
+    end_to_end_drift = abs(float(slope)) * float(t_arr[-1] - t_arr[0])
+    sig_sfo = (rms_err < 0.85) and (abs(float(slope)) > 3.5 * se_slope) and (end_to_end_drift > 0.25)
+    sfo_ppm = (-float(slope) * 1e6) if sig_sfo else 0.0
 
     # Residual CFO from unwrapped phase progression (only if phase slope is coherent)
     phases = np.unwrap(np.angle(np.array(uw_peaks)))
@@ -376,7 +400,8 @@ def rx_demod_scfde_burst(
     *,
     n_blocks: int,
     n_coded_bits: int,
-    sps: int = 5,
+    profile: SCFDEProfile | str | None = None,
+    sps: int | None = None,
     fs_hz: int = BASEBAND_FS_HZ,
     enable_cauchy_blanker: bool = True,
     enable_noise_whitening: bool = True,
@@ -385,11 +410,24 @@ def rx_demod_scfde_burst(
     equalizer=None,
     auto_bypass_high_snr: bool = True,
 ) -> tuple[np.ndarray, RXDiagnostics]:
-    """Full UW-SC-FDE receiver with pluggable Phase 4 Stage 1 (1D-CNN) & Stage 2 (2D-CNN)."""
-    # 1. Stage 0a / Stage 1: Neural 1D-CNN QRN/QRM exciser (auto-bypassed on clean >13.5 dB Gaussian!)
-    use_nn_s1 = denoiser is not None and not (
-        auto_bypass_high_snr
-        and _should_bypass_stage1_denoiser(rx_iq, fs_hz=fs_hz, known_noise_var=known_noise_var)
+    """Full UW-SC-FDE receiver for any `SCFDEProfile` (500/2400/2700 Hz) + Phase 4 Neural RX."""
+    prof = resolve_scfde_profile(profile)
+    eff_sps = prof.sps if sps is None else sps
+    blk_syms = prof.block_syms
+    uw_guard = prof.uw_guard_syms
+    uw_pilot = prof.uw_pilot_syms
+    uw_syms = prof.uw_syms
+    data_syms = prof.data_syms
+    inband_half = 0.50 * prof.occupied_bw_hz
+
+    # Stage 1 1D-CNN was trained specifically on 2.4 kHz (sps=5); auto-bypass on high-SNR Gaussian or other BWs
+    use_nn_s1 = (
+        denoiser is not None
+        and prof.name == "scfde_2400"
+        and not (
+            auto_bypass_high_snr
+            and _should_bypass_stage1_denoiser(rx_iq, fs_hz=fs_hz, known_noise_var=known_noise_var)
+        )
     )
     if use_nn_s1:
         iq = denoiser.denoise(rx_iq)
@@ -398,20 +436,27 @@ def rx_demod_scfde_burst(
     else:
         iq = rx_iq.astype(np.complex64, copy=False)
 
-    # 2. Estimate pre-burst noise+QRM PSD before matched filtering (quiet lead samples)
-    lead_n = min(len(iq) // 10, 24 * sps)
-
     # 3. Stage 0b: RRC matched filter (compensate filter group delay cleanly)
-    taps = rrc_taps(sps=sps, alpha=SCFDE_RRC_ALPHA)
-    mf_full = np.convolve(iq, taps[::-1], mode="full") / np.float32(np.sqrt(sps))
+    taps = rrc_taps(sps=eff_sps, alpha=prof.rrc_alpha, span_symbols=prof.rrc_span_syms)
+    mf_full = np.convolve(iq, taps[::-1], mode="full") / np.float32(np.sqrt(eff_sps))
     mf_delay = len(taps) - 1
     mf = mf_full[mf_delay : mf_delay + len(iq)].astype(np.complex64)
 
     # Optional narrowband CW/carrier notch when whitening is enabled (protects both sync & UW pilots)
-    mf_clean = _notch_cw_for_sync(mf, fs_hz=fs_hz) if enable_noise_whitening else mf
+    mf_clean = (
+        _notch_cw_for_sync(mf, fs_hz=fs_hz, inband_half_hz=inband_half)
+        if enable_noise_whitening
+        else mf
+    )
 
     # 4. Coarse + fine preamble sync & CFO recovery
-    payload_start, cfo_hz = _sync_preamble_sc(mf_clean, sps=sps, fs_hz=fs_hz)
+    payload_start, cfo_hz = _sync_preamble_sc(
+        mf_clean,
+        sps=eff_sps,
+        fs_hz=fs_hz,
+        half_len=prof.preamble_half_len,
+        inband_half_hz=inband_half,
+    )
 
     # Remove coarse CFO from full matched-filtered stream
     t_all = np.arange(len(mf_clean), dtype=np.float64) / fs_hz
@@ -419,15 +464,22 @@ def rx_demod_scfde_burst(
 
     # 5. Track continuous SFO (±100 ppm) & residual CFO across the burst's Unique Words
     sfo_ppm, res_cfo_hz = _estimate_sfo_and_residual_cfo(
-        mf_derot, payload_start, n_blocks, sps=sps, fs_hz=fs_hz
+        mf_derot,
+        payload_start,
+        n_blocks,
+        sps=eff_sps,
+        fs_hz=fs_hz,
+        block_syms=blk_syms,
+        uw_guard_syms=uw_guard,
+        uw_pilot_syms=uw_pilot,
     )
     total_cfo_hz = cfo_hz + res_cfo_hz
     if abs(res_cfo_hz) > 1e-4:
         mf_derot = (mf_clean * np.exp(-1j * 2.0 * np.pi * total_cfo_hz * t_all)).astype(np.complex64)
 
     # Sample the payload symbols at exact SFO-corrected fractional sample positions!
-    total_payload_syms = n_blocks * SCFDE_BLOCK_SYMS + SCFDE_UW_SYMS
-    step_samp = sps / (1.0 + sfo_ppm * 1e-6)
+    total_payload_syms = n_blocks * blk_syms + uw_syms
+    step_samp = eff_sps / (1.0 + sfo_ppm * 1e-6)
     sym_times = payload_start + np.arange(total_payload_syms, dtype=np.float64) * step_samp
     src_t = np.arange(len(mf_derot), dtype=np.float64)
     cs_re = CubicSpline(src_t, mf_derot.real.astype(np.float64), extrapolate=False)
@@ -436,20 +488,20 @@ def rx_demod_scfde_burst(
     rx_syms = np.zeros(total_payload_syms, dtype=np.complex64)
     rx_syms[valid] = (cs_re(sym_times[valid]) + 1j * cs_im(sym_times[valid])).astype(np.complex64)
 
-    # 6. Estimate exact zero-ISI 8-tap channel impulse response at every UW boundary (n_blocks + 1 UWs)
-    chu8 = chu_unique_word(SCFDE_UW_PILOT_SYMS)
-    chu8_fft = np.fft.fft(chu8)
-    uw_ref12 = cp_chu_unique_word()
+    # 6. Estimate exact zero-ISI N-tap channel impulse response at every UW boundary
+    chu_p = chu_unique_word(uw_pilot)
+    chu_fft = np.fft.fft(chu_p)
+    uw_ref = cp_chu_unique_word(guard_len=uw_guard, pilot_len=uw_pilot)
 
-    h_list = np.zeros((n_blocks + 1, SCFDE_UW_PILOT_SYMS), dtype=np.complex64)
-    uw_residuals: list[np.ndarray] = []
+    h_list = np.zeros((n_blocks + 1, uw_pilot), dtype=np.complex64)
     for b in range(n_blocks + 1):
-        off = b * SCFDE_BLOCK_SYMS
-        uw_obs = rx_syms[off : off + SCFDE_UW_SYMS]
-        h_list[b] = _estimate_uw_channel_8tap(uw_obs, chu8_fft)
+        off = b * blk_syms
+        uw_obs = rx_syms[off : off + uw_syms]
+        h_list[b] = _estimate_uw_channel_ntap(
+            uw_obs, chu_fft, guard_syms=uw_guard, pilot_syms=uw_pilot
+        )
 
-    # Adaptive UW temporal smoothing: measure Doppler rate from adjacent-UW difference.
-    # On slow/AWGN channels, average wider (5-tap) to cut pilot noise; on fast Doppler, keep 3-tap!
+    # Adaptive UW temporal smoothing based on measured Doppler rate
     if n_blocks >= 4:
         diff_ratio = float(
             np.mean(np.abs(h_list[1:] - h_list[:-1]) ** 2)
@@ -457,7 +509,6 @@ def rx_demod_scfde_burst(
         )
         h_smooth = h_list.copy()
         if diff_ratio < 0.12:
-            # Slow/static channel: 5-tap smoothing cuts channel-estimation noise by ~2.5x!
             h_smooth[1] = 0.25 * h_list[0] + 0.5 * h_list[1] + 0.25 * h_list[2]
             h_smooth[-2] = 0.25 * h_list[-3] + 0.5 * h_list[-2] + 0.25 * h_list[-1]
             h_smooth[2:-2] = (
@@ -471,108 +522,100 @@ def rx_demod_scfde_burst(
             h_smooth[1:-1] = 0.2 * h_list[:-2] + 0.6 * h_list[1:-1] + 0.2 * h_list[2:]
         h_list = h_smooth
 
-    # 7. Estimate per-bin 96-point Noise + QRM PSD!
-    #    - Scalar thermal noise floor from UW pilot self-consistency
-    #    - Narrowband in-band QRM spikes from symbol-rate quiet lead buffer (or FFT of difference blocks)
-    # Collect symbol-rate quiet noise samples before preamble for exact narrowband QRM PSD
-    quiet_end = max(0, int(payload_start - 140 * sps))
-    if enable_noise_whitening and quiet_end >= 20 * sps:
-        # Take symbol-spaced quiet samples and compute 96-pt PSD (reveals any in-band CW/FT8 carrier!)
-        q_syms = mf_derot[max(0, quiet_end - SCFDE_BLOCK_SYMS * sps) : quiet_end : sps]
-        if len(q_syms) >= 16:
-            q_pad = np.zeros(SCFDE_BLOCK_SYMS, dtype=np.complex64)
+    # 7. Estimate per-bin block-length Noise + QRM PSD
+    pre_syms = prof.preamble_cp_len + 2 * prof.preamble_half_len + 4
+    quiet_end = max(0, int(payload_start - pre_syms * eff_sps))
+    if enable_noise_whitening and quiet_end >= 12 * eff_sps:
+        q_syms = mf_derot[max(0, quiet_end - blk_syms * eff_sps) : quiet_end : eff_sps]
+        if len(q_syms) >= 12:
+            q_pad = np.zeros(blk_syms, dtype=np.complex64)
             q_pad[: len(q_syms)] = q_syms * np.hanning(len(q_syms))
-            scale = SCFDE_BLOCK_SYMS / max(float(np.sum(np.hanning(len(q_syms)) ** 2)), 1e-6)
-            psd_quiet = (np.abs(np.fft.fft(q_pad)) ** 2).astype(np.float64) * scale / SCFDE_BLOCK_SYMS
+            scale = blk_syms / max(float(np.sum(np.hanning(len(q_syms)) ** 2)), 1e-6)
+            psd_quiet = (np.abs(np.fft.fft(q_pad)) ** 2).astype(np.float64) * scale / blk_syms
         else:
             psd_quiet = None
     else:
         psd_quiet = None
 
-    # Measure scalar symbol noise variance from adjacent-UW difference (cancels static channel!)
+    # Measure scalar symbol noise variance from UW pilot residual
     if n_blocks >= 1:
         pilot_obs = np.stack(
             [
-                rx_syms[
-                    b * SCFDE_BLOCK_SYMS + SCFDE_UW_GUARD_SYMS : b * SCFDE_BLOCK_SYMS + SCFDE_UW_SYMS
-                ]
+                rx_syms[b * blk_syms + uw_guard : b * blk_syms + uw_syms]
                 for b in range(n_blocks + 1)
             ]
         )
-        # Reconstruct expected pilot from smoothed h_list
-        pred_pilots = np.fft.ifft(np.fft.fft(h_list, axis=1) * chu8_fft[None, :], axis=1)
+        pred_pilots = np.fft.ifft(np.fft.fft(h_list, axis=1) * chu_fft[None, :], axis=1)
         err = pilot_obs - pred_pilots
-        est_sym_nv = float(np.mean(np.abs(err) ** 2)) * (8.0 / 6.0)  # df correction
+        df_corr = uw_pilot / max(uw_pilot - 2.0, 1.0)
+        est_sym_nv = float(np.mean(np.abs(err) ** 2)) * df_corr
     else:
         est_sym_nv = 0.05
 
     if known_noise_var is not None:
-        # Convert sample noise_var at fs_hz to symbol-rate matched-filter noise_var
-        sym_nv_ref = known_noise_var / sps
+        sym_nv_ref = known_noise_var / eff_sps
         scalar_nv = max(0.5 * sym_nv_ref + 0.5 * est_sym_nv, 1e-4)
     else:
         scalar_nv = max(est_sym_nv, 1e-4)
 
-    # Also inspect block-mean FFT energy across payload blocks to catch active in-band CW QRM
-    # even when CW was keyed off during the short quiet lead!
     if enable_noise_whitening and n_blocks >= 4:
-        blk_mat = rx_syms[: n_blocks * SCFDE_BLOCK_SYMS].reshape(n_blocks, SCFDE_BLOCK_SYMS)
-        blk_psd = np.mean(np.abs(np.fft.fft(blk_mat, axis=1)) ** 2, axis=0) / SCFDE_BLOCK_SYMS
+        blk_mat = rx_syms[: n_blocks * blk_syms].reshape(n_blocks, blk_syms)
+        blk_psd = np.mean(np.abs(np.fft.fft(blk_mat, axis=1)) ** 2, axis=0) / blk_syms
         med_psd = float(np.median(blk_psd))
-        # Bins > 4x median block PSD are narrowband CW/carrier QRM spikes!
         qrm_excess = np.maximum(0.0, blk_psd - 3.5 * med_psd)
-        noise_psd_96 = np.full(SCFDE_BLOCK_SYMS, scalar_nv, dtype=np.float64) + qrm_excess
+        noise_psd_blk = np.full(blk_syms, scalar_nv, dtype=np.float64) + qrm_excess
         if psd_quiet is not None:
-            noise_psd_96 = np.maximum(noise_psd_96, psd_quiet)
+            noise_psd_blk = np.maximum(noise_psd_blk, psd_quiet)
     else:
-        noise_psd_96 = np.full(SCFDE_BLOCK_SYMS, scalar_nv, dtype=np.float64)
+        noise_psd_blk = np.full(blk_syms, scalar_nv, dtype=np.float64)
 
-    # 8. Block-by-block Noise-Whitened MMSE FDE (interpolating leading & trailing UW channel!)
+    # 8. Block-by-block Noise-Whitened MMSE FDE
     eq_data_list: list[np.ndarray] = []
     rx_data_list: list[np.ndarray] = []
-    rx_blk_arr = np.empty((n_blocks, SCFDE_BLOCK_SYMS), dtype=np.complex64)
-    h_freq_arr = np.empty((n_blocks, SCFDE_BLOCK_SYMS), dtype=np.complex64)
-    h_time_arr = np.empty((n_blocks, SCFDE_UW_PILOT_SYMS), dtype=np.complex64)
+    rx_blk_arr = np.empty((n_blocks, blk_syms), dtype=np.complex64)
+    h_freq_arr = np.empty((n_blocks, blk_syms), dtype=np.complex64)
+    h_time_arr = np.empty((n_blocks, uw_pilot), dtype=np.complex64)
     eff_nv_list: list[float] = []
 
-    for b in range(n_blocks):
-        off = b * SCFDE_BLOCK_SYMS
-        rx_blk = rx_syms[off + SCFDE_UW_SYMS : off + SCFDE_UW_SYMS + SCFDE_BLOCK_SYMS]
-        rx_blk_arr[b] = rx_blk
-        rx_data_list.append(rx_blk[:SCFDE_DATA_SYMS])
+    n_causal = 6 if uw_pilot >= 8 else max(1, uw_pilot - 1)
+    n_pre = uw_pilot - n_causal
 
-        # Mid-block channel impulse response (interpolated between leading & trailing UW)
+    for b in range(n_blocks):
+        off = b * blk_syms
+        rx_blk = rx_syms[off + uw_syms : off + uw_syms + blk_syms]
+        rx_blk_arr[b] = rx_blk
+        rx_data_list.append(rx_blk[:data_syms])
+
         h_mid = 0.5 * (h_list[b] + h_list[b + 1])
         pk_h = float(np.max(np.abs(h_mid)))
-        tap_noise_std = float(np.sqrt(scalar_nv / (SCFDE_UW_PILOT_SYMS * 3.0)))
+        tap_noise_std = float(np.sqrt(scalar_nv / (uw_pilot * 3.0)))
         tap_thresh = max(0.10 * pk_h, min(0.45 * pk_h, 1.8 * tap_noise_std))
         if pk_h > 0:
             h_mid = np.where(np.abs(h_mid) >= tap_thresh, h_mid, 0.0).astype(np.complex64)
         h_time_arr[b] = h_mid
 
-        # With First-Arriving-Path sync, multipath taps are causal (0..+5 = 0..2.6 ms) with -2..-1 margin
-        h_pad = np.zeros(SCFDE_BLOCK_SYMS, dtype=np.complex64)
-        h_pad[:6] = h_mid[:6]
-        h_pad[-2:] = h_mid[6:8]
+        h_pad = np.zeros(blk_syms, dtype=np.complex64)
+        h_pad[:n_causal] = h_mid[:n_causal]
+        if n_pre > 0:
+            h_pad[-n_pre:] = h_mid[n_causal : n_causal + n_pre]
         h_freq = np.fft.fft(h_pad)
         h_freq_arr[b] = h_freq
 
-        eq_blk = noise_whitened_mmse_fde(rx_blk, h_freq, noise_psd_96)
+        eq_blk = noise_whitened_mmse_fde(rx_blk, h_freq, noise_psd_blk)
 
         h2 = (np.abs(h_freq) ** 2).astype(np.float64)
-        denom = h2 + np.maximum(noise_psd_96, 1e-9)
+        denom = h2 + np.maximum(noise_psd_blk, 1e-9)
         mu_mmse = max(float(np.mean(h2 / denom)), 0.05)
         eq_blk = (eq_blk / np.float32(mu_mmse)).astype(np.complex64)
 
-        eq_uw = eq_blk[SCFDE_DATA_SYMS:]
-        cpe = np.vdot(uw_ref12, eq_uw)
+        eq_uw = eq_blk[data_syms:]
+        cpe = np.vdot(uw_ref, eq_uw)
         if abs(cpe) > 1e-6:
             rot_cpe = np.exp(-1j * np.angle(cpe)).astype(np.complex64)
             eq_blk = (eq_blk * rot_cpe).astype(np.complex64)
-            # Absorb CPE into stored h_freq so Soft-IC turbo iterations stay phase-locked!
             h_freq_arr[b] = (h_freq * np.conj(rot_cpe)).astype(np.complex64)
 
-        eq_data_list.append(eq_blk[:SCFDE_DATA_SYMS])
+        eq_data_list.append(eq_blk[:data_syms])
         sinr = mu_mmse / max(1.0 - mu_mmse, 1e-4)
         eff_nv_list.append(max(1.0 / max(sinr, 1e-3), 1e-3))
 
@@ -580,13 +623,15 @@ def rx_demod_scfde_burst(
     rx_data_syms = np.concatenate(rx_data_list).astype(np.complex64)
     eff_nv_blocks = np.array(eff_nv_list, dtype=np.float32)
     mean_eff_nv = float(np.median(eff_nv_blocks)) if len(eff_nv_blocks) else scalar_nv
-    # Demap continuously across all blocks (preserving pi/4-QPSK & pi/2-BPSK phase index!)
-    # while scaling each block by its own local effective noise variance.
-    nv_per_sym = np.repeat(eff_nv_blocks, SCFDE_DATA_SYMS)
+    nv_per_sym = np.repeat(eff_nv_blocks, data_syms)
     llrs = demap_symbols_to_llrs(eq_symbols, modulation, nv_per_sym, num_bits=n_coded_bits)
 
     mod_low = modulation.lower()
-    if equalizer is not None and mod_low not in ("pi/2-bpsk-walsh4", "pi/2-bpsk-rep2"):
+    if (
+        equalizer is not None
+        and prof.name == "scfde_2400"
+        and mod_low not in ("pi/2-bpsk-walsh4", "pi/2-bpsk-rep2")
+    ):
         from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol
 
         m_bits = bits_per_constellation_symbol(modulation)
@@ -613,7 +658,7 @@ def rx_demod_scfde_burst(
         rx_data_syms=rx_data_syms,
         h_freqs=h_freq_arr,
         h_time_grid=h_time_arr,
-        noise_psd_96=noise_psd_96,
+        noise_psd_96=noise_psd_blk,
         eff_nv_blocks=eff_nv_blocks,
     )
     return llrs, diag

@@ -81,16 +81,19 @@ def soft_ic_mmse_turbo_block(
     noise_psd: np.ndarray,
     s_prior_data: np.ndarray,
     s_var_data: np.ndarray,
+    *,
+    uw_ref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Physics Soft-Interference-Cancellation MMSE FDE for one 96-symbol UW-SC-FDE block!
+    """Physics Soft-Interference-Cancellation MMSE FDE for one UW-SC-FDE block!
 
     Subtracts the known multipath echo of already-confident symbols (`s_prior_data` +
     known trailing UW) in frequency domain, equalizes the residual using the reduced
     posterior symbol variance `v_bar`, and restores the exact extrinsic symbol estimate
     `s_ext = s_prior + (x_eq_res / mu)`.
     """
-    uw_ref = cp_chu_unique_word()
-    s_prior = np.concatenate([s_prior_data, uw_ref]).astype(np.complex64)
+    uw = cp_chu_unique_word() if uw_ref is None else uw_ref
+    n_data = len(s_prior_data)
+    s_prior = np.concatenate([s_prior_data, uw]).astype(np.complex64)
     # Average residual data symbol variance across block (UW variance == 0!)
     v_bar = max(float(np.mean(s_var_data)), 0.02)
 
@@ -106,7 +109,7 @@ def soft_ic_mmse_turbo_block(
 
     res_eq = np.fft.ifft(Y_res * W).astype(np.complex64)
     # Extrinsic soft-IC symbol estimate (unbiased: E[s_ext | s_k] = s_k!)
-    s_ext = (s_prior[:SCFDE_DATA_SYMS] + res_eq[:SCFDE_DATA_SYMS] / np.float32(mu)).astype(np.complex64)
+    s_ext = (s_prior[:n_data] + res_eq[:n_data] / np.float32(mu)).astype(np.complex64)
     # Effective post-SIC noise variance strictly shrinks as v_bar -> 0!
     eff_nv = max((1.0 - v_bar * mu) / max(mu, 1e-4), 1e-3)
     return s_ext, float(eff_nv)

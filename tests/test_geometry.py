@@ -127,7 +127,7 @@ def test_csi_pack_unpack_and_hysteresis_handoff() -> None:
 
 def test_mcs_ladder_and_crc_sanity() -> None:
     ids = sorted(MCS_TABLE)
-    assert ids == [-2, -1, 0, 1, 2, 3, 4, 5, 6]
+    assert ids == [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
     snrs = [MCS_TABLE[i].min_awgn_snr_2500_db for i in ids]
     assert snrs == sorted(snrs)
     assert MCS_TABLE[-2].regime is Regime.DEEP_FSK

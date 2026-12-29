@@ -8,10 +8,12 @@ from hf_ai_modem.constants import (
     BASEBAND_FS_HZ,
     SCFDE_2400_FS_SYM,
     SCFDE_DATA_SYMS,
+    SCFDE_PROFILES,
     SCFDE_RRC_ALPHA,
     SCFDE_UW_GUARD_SYMS,
     SCFDE_UW_PILOT_SYMS,
     SCFDE_UW_SYMS,
+    SCFDEProfile,
 )
 
 # 4-chip orthogonal Walsh code for MCS 0 (-10 dB survival floor)
@@ -52,16 +54,17 @@ def _preamble_half_seq(half_len: int = 64) -> np.ndarray:
     return (c * pn).astype(np.complex64)
 
 
-def build_sync_preamble(half_len: int = 64) -> np.ndarray:
-    """Build 2x repeated PN-modulated Chu-64 preamble (128 symbols) + 8-sym cyclic prefix.
+def build_sync_preamble(half_len: int = 64, cp_len: int = 8) -> np.ndarray:
+    """Build 2x repeated PN-modulated Chu preamble + cyclic prefix.
 
-    Multiplying Chu-64 by a fixed +/-1 PN sequence preserves exact 0.0 dB PAPR and
+    Multiplying Chu by a fixed +/-1 PN sequence preserves exact 0.0 dB PAPR and
     Schmidl-Cox two-half periodicity while completely eliminating chirp range-Doppler
-    aliasing at +/-30 Hz multiples.
+    aliasing.
     """
     c = _preamble_half_seq(half_len)
-    # 8-sym cyclic prefix + 2x PN-Chu-64 = 136 symbols (70.8 ms)
-    return np.concatenate([c[-8:], c, c]).astype(np.complex64)
+    if cp_len <= 0:
+        return np.concatenate([c, c]).astype(np.complex64)
+    return np.concatenate([c[-cp_len:], c, c]).astype(np.complex64)
 
 
 def _gray_order(n_bits: int) -> np.ndarray:
@@ -137,7 +140,7 @@ def apsk_constellation(name: str) -> np.ndarray:
             pts[qg | 0b101] = outs[1]
             pts[qg | 0b111] = outs[2]
             pts[qg | 0b110] = outs[3]
-    elif key == "64-apsk":
+    elif key in ("64-apsk", "64-qam"):
         # Exact 2D Gray 8x8 64-QAM (combined with TX soft-clip PAPR limiter ~5.5 dB):
         # 2.57x larger minimum Euclidean distance than polar 16-pt inner-ring APSK (+4 dB @ +20 dB SNR!).
         #   bits [b5,b4,b3] = 3-bit Gray I-level in {-7,-5,-3,-1,+1,+3,+5,+7}
@@ -148,6 +151,14 @@ def apsk_constellation(name: str) -> np.ndarray:
         for ii, gi in enumerate(g3):
             for qq, gq in enumerate(g3):
                 pts[(gi << 3) | gq] = levels[ii] + 1j * levels[qq]
+    elif key in ("256-qam", "256-apsk"):
+        # Exact 2D Gray 16x16 256-QAM (for MCS 7 @ +25..26 dB clean HF / 6m / 2m LOS!)
+        levels = np.arange(-15.0, 16.0, 2.0, dtype=np.float32)
+        g4 = _gray_order(4)
+        pts = np.empty(256, dtype=np.complex64)
+        for ii, gi in enumerate(g4):
+            for qq, gq in enumerate(g4):
+                pts[(gi << 4) | gq] = levels[ii] + 1j * levels[qq]
     else:
         raise ValueError(f"Unknown constellation: {name!r}")
 
@@ -286,6 +297,8 @@ def assemble_uw_scfde_blocks(
     uw_len: int = SCFDE_UW_SYMS,
     data_per_block: int = SCFDE_DATA_SYMS,
     append_closing_uw: bool = True,
+    guard_len: int | None = None,
+    pilot_len: int | None = None,
 ) -> np.ndarray:
     """Insert CP-Chu Unique Word before every `data_per_block` payload symbols."""
     if data_symbols.ndim != 1:
@@ -293,22 +306,27 @@ def assemble_uw_scfde_blocks(
     pad = (-len(data_symbols)) % data_per_block
     if pad:
         data_symbols = np.concatenate([data_symbols, np.zeros(pad, dtype=np.complex64)])
-    uw = cp_chu_unique_word(
-        guard_len=max(0, uw_len - SCFDE_UW_PILOT_SYMS),
-        pilot_len=min(uw_len, SCFDE_UW_PILOT_SYMS),
-    )
+    p_len = pilot_len if pilot_len is not None else min(uw_len, SCFDE_UW_PILOT_SYMS)
+    g_len = guard_len if guard_len is not None else max(0, uw_len - p_len)
+    uw = cp_chu_unique_word(guard_len=g_len, pilot_len=p_len)
+    eff_uw_len = len(uw)
     n_blocks = len(data_symbols) // data_per_block
     blocks = data_symbols.reshape(n_blocks, data_per_block)
-    uw_col = np.broadcast_to(uw, (n_blocks, uw_len))
+    uw_col = np.broadcast_to(uw, (n_blocks, eff_uw_len))
     stream = np.concatenate([uw_col, blocks], axis=1).reshape(-1)
     if append_closing_uw:
         stream = np.concatenate([stream, uw])
     return stream.astype(np.complex64, copy=False)
 
 
-def pulse_shape(symbols: np.ndarray, sps: int = 5, alpha: float = SCFDE_RRC_ALPHA) -> np.ndarray:
+def pulse_shape(
+    symbols: np.ndarray,
+    sps: int = 5,
+    alpha: float = SCFDE_RRC_ALPHA,
+    span_symbols: int = 12,
+) -> np.ndarray:
     """Upsample complex symbols by `sps` and apply RRC pulse shaping (exact linear conv)."""
-    taps = rrc_taps(sps=sps, alpha=alpha)
+    taps = rrc_taps(sps=sps, alpha=alpha, span_symbols=span_symbols)
     up = np.zeros(len(symbols) * sps, dtype=np.complex64)
     up[::sps] = symbols
     # Scale by sqrt(sps) so baseband sample power ~ symbol power
@@ -328,9 +346,9 @@ def soft_clip_papr(
     n = len(y)
     nfft = 1 << int(np.ceil(np.log2(n)))
     freqs = np.fft.fftfreq(nfft, d=1.0 / fs_hz)
-    # Smooth cosine-tapered in-band mask strictly inside 2.4 kHz
+    # Smooth cosine-tapered in-band mask strictly inside channel mask
     half_bw = 0.5 * max_bw_hz
-    trans = 60.0
+    trans = 40.0
     mask = np.ones(nfft, dtype=np.float64)
     abs_f = np.abs(freqs)
     mask[abs_f >= half_bw] = 0.0
@@ -381,39 +399,73 @@ def measure_oob_imd_dbc(
     return float(10.0 * np.log10(max(oob_peak, 1e-15) / max(in_psd, 1e-15)))
 
 
+def resolve_scfde_profile(profile: SCFDEProfile | str | None = None) -> SCFDEProfile:
+    if profile is None:
+        return SCFDE_PROFILES["scfde_2400"]
+    if isinstance(profile, str):
+        return SCFDE_PROFILES[profile]
+    return profile
+
+
 def sc_fde_tx_burst(
     coded_bits: np.ndarray,
     modulation: str,
     *,
-    sps: int = 5,
-    alpha: float = SCFDE_RRC_ALPHA,
+    profile: SCFDEProfile | str | None = None,
+    sps: int | None = None,
+    alpha: float | None = None,
     clip_papr_db: float | None = None,
-    lead_silence_syms: int = 32,
-    tail_silence_syms: int = 16,
+    lead_silence_syms: int | None = None,
+    tail_silence_syms: int | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Generate complete baseband UW-SC-FDE TX burst (silence + preamble + UW blocks + RRC)."""
+    """Generate complete baseband UW-SC-FDE TX burst for any `SCFDEProfile` (500/2400/2700 Hz)."""
+    prof = resolve_scfde_profile(profile)
+    eff_sps = prof.sps if sps is None else sps
+    eff_alpha = prof.rrc_alpha if alpha is None else alpha
+    eff_lead = (16 if prof.sps >= 20 else 32) if lead_silence_syms is None else lead_silence_syms
+    eff_tail = (8 if prof.sps >= 20 else 16) if tail_silence_syms is None else tail_silence_syms
+
     data_syms = map_bits_to_symbols(coded_bits, modulation)
     n_data_syms = len(data_syms)
-    n_blocks = int(np.ceil(n_data_syms / SCFDE_DATA_SYMS))
-    payload_stream = assemble_uw_scfde_blocks(data_syms, append_closing_uw=True)
-    preamble = build_sync_preamble(half_len=64)
+    n_blocks = int(np.ceil(n_data_syms / prof.data_syms))
+    payload_stream = assemble_uw_scfde_blocks(
+        data_syms,
+        uw_len=prof.uw_syms,
+        data_per_block=prof.data_syms,
+        append_closing_uw=True,
+        guard_len=prof.uw_guard_syms,
+        pilot_len=prof.uw_pilot_syms,
+    )
+    preamble = build_sync_preamble(half_len=prof.preamble_half_len, cp_len=prof.preamble_cp_len)
 
-    lead = np.zeros(lead_silence_syms, dtype=np.complex64)
-    tail = np.zeros(tail_silence_syms, dtype=np.complex64)
+    lead = np.zeros(eff_lead, dtype=np.complex64)
+    tail = np.zeros(eff_tail, dtype=np.complex64)
     full_syms = np.concatenate([lead, preamble, payload_stream, tail])
 
-    iq = pulse_shape(full_syms, sps=sps, alpha=alpha)
+    iq = pulse_shape(full_syms, sps=eff_sps, alpha=eff_alpha, span_symbols=prof.rrc_span_syms)
+    fs_eff = int(round(prof.fs_sym * eff_sps))
     if clip_papr_db is not None:
-        iq = soft_clip_papr(iq, target_papr_db=clip_papr_db, fs_hz=int(SCFDE_2400_FS_SYM * sps))
+        iq = soft_clip_papr(
+            iq,
+            target_papr_db=clip_papr_db,
+            max_bw_hz=prof.max_clip_bw_hz,
+            fs_hz=fs_eff,
+        )
 
     meta = {
+        "profile": prof.name,
         "n_coded_bits": len(coded_bits),
         "n_data_syms": n_data_syms,
         "n_blocks": n_blocks,
         "preamble_len_syms": len(preamble),
-        "lead_silence_syms": lead_silence_syms,
-        "sps": sps,
+        "lead_silence_syms": eff_lead,
+        "sps": eff_sps,
+        "occupied_bw_hz": prof.occupied_bw_hz,
         "papr_db": measure_papr_db(iq),
-        "oob_imd_dbc": measure_oob_imd_dbc(iq, fs_hz=int(SCFDE_2400_FS_SYM * sps)),
+        "oob_imd_dbc": measure_oob_imd_dbc(
+            iq,
+            fs_hz=fs_eff,
+            inband_half_hz=0.5 * prof.max_clip_bw_hz,
+        ),
     }
     return iq, meta

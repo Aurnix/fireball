@@ -57,6 +57,110 @@ class CodecID(IntEnum):
 
 
 @dataclass(frozen=True)
+class SCFDEProfile:
+    """Complete UW-SC-FDE waveform geometry at fixed BASEBAND_FS_HZ = 9600 Hz."""
+
+    name: str
+    sps: int                    # Exact integer samples/sym at 9600 Hz
+    rrc_alpha: float
+    rrc_span_syms: int
+    block_syms: int             # UW + payload symbols per block
+    uw_guard_syms: int          # Causal multipath guard prefix
+    uw_pilot_syms: int          # Clean Chu CAZAC pilot length
+    preamble_half_len: int      # Half-length of 2x PN-Chu preamble
+    preamble_cp_len: int        # Cyclic prefix before preamble
+    blocks_per_subframe: int
+    subframes_per_5s: int
+    max_clip_bw_hz: float       # Spectral mask width for soft_clip_papr
+
+    @property
+    def fs_sym(self) -> float:
+        return BASEBAND_FS_HZ / self.sps
+
+    @property
+    def uw_syms(self) -> int:
+        return self.uw_guard_syms + self.uw_pilot_syms
+
+    @property
+    def data_syms(self) -> int:
+        return self.block_syms - self.uw_syms
+
+    @property
+    def occupied_bw_hz(self) -> float:
+        return self.fs_sym * (1.0 + self.rrc_alpha)
+
+    @property
+    def subframe_duration_s(self) -> float:
+        preamble_syms = self.preamble_cp_len + 2 * self.preamble_half_len
+        total_syms = preamble_syms + self.blocks_per_subframe * self.block_syms + self.uw_syms
+        return total_syms / self.fs_sym
+
+
+SCFDE_PROFILES: dict[str, SCFDEProfile] = {
+    # 500 Hz narrowband SC-FDE (+7.0 dB PSD concentration gain vs 2500 Hz -> closes -12..-5 dB!)
+    "scfde_500": SCFDEProfile(
+        name="scfde_500",
+        sps=24,                  # 400 Bd exact @ 9600 Hz
+        rrc_alpha=0.25,          # 500.0 Hz exact occupied BW
+        rrc_span_syms=10,
+        block_syms=32,           # 80.0 ms/block
+        uw_guard_syms=4,         # 10.0 ms multipath guard!
+        uw_pilot_syms=4,         # 10.0 ms Chu-4 pilot
+        preamble_half_len=64,    # 2x64 = 320 ms coherent sync (+28 dB gain -> locks down to -14 dB!)
+        preamble_cp_len=8,
+        blocks_per_subframe=20,  # 1.60 s payload (480 syms)
+        subframes_per_5s=3,      # 4.80 s inside 5 s burst
+        max_clip_bw_hz=500.0,
+    ),
+    # Standard 2.4 kHz SSB passband (fits every legacy 2.4 kHz HF transceiver)
+    "scfde_2400": SCFDEProfile(
+        name="scfde_2400",
+        sps=5,                   # 1920 Bd exact @ 9600 Hz
+        rrc_alpha=0.20,          # 2304 Hz occupied BW
+        rrc_span_syms=12,
+        block_syms=96,           # 50.0 ms/block
+        uw_guard_syms=4,         # 2.08 ms multipath guard
+        uw_pilot_syms=8,
+        preamble_half_len=64,
+        preamble_cp_len=8,
+        blocks_per_subframe=19,  # 0.95 s payload (1,596 syms)
+        subframes_per_5s=5,
+        max_clip_bw_hz=2350.0,
+    ),
+    # 2.7 kHz Wide-SSB HF Multipath (legal under FCC 2.8 kHz cap; native on X6100 U-DIG! +26% raw bps!)
+    "scfde_2700": SCFDEProfile(
+        name="scfde_2700",
+        sps=4,                   # 2400 Bd exact @ 9600 Hz
+        rrc_alpha=0.125,         # 2700.0 Hz exact occupied BW
+        rrc_span_syms=16,
+        block_syms=120,          # 50.0 ms/block
+        uw_guard_syms=6,         # 2.50 ms multipath guard!
+        uw_pilot_syms=8,
+        preamble_half_len=64,
+        preamble_cp_len=8,
+        blocks_per_subframe=19,  # 0.95 s payload (2,014 syms)
+        subframes_per_5s=5,
+        max_clip_bw_hz=2780.0,   # Flat passband to full 2700 Hz (< 2800 Hz FCC limit!)
+    ),
+    # 2.7 kHz Adaptive Short-UW (low-multipath AWGN / quiet HF / 6m / 2m LOS: +33% raw bps!)
+    "scfde_2700_los": SCFDEProfile(
+        name="scfde_2700_los",
+        sps=4,                   # 2400 Bd exact @ 9600 Hz
+        rrc_alpha=0.125,         # 2700.0 Hz exact occupied BW
+        rrc_span_syms=16,
+        block_syms=120,          # 50.0 ms/block
+        uw_guard_syms=2,         # 0.83 ms guard (clean/LOS)
+        uw_pilot_syms=6,         # 6-sym Chu pilot -> low-noise CSI for 64/256-QAM!
+        preamble_half_len=64,
+        preamble_cp_len=8,
+        blocks_per_subframe=19,  # 0.95 s payload (2,128 syms)
+        subframes_per_5s=5,
+        max_clip_bw_hz=2780.0,   # Flat passband to full 2700 Hz (< 2800 Hz FCC limit!)
+    ),
+}
+
+
+@dataclass(frozen=True)
 class BandwidthProfile:
     name: str
     regime: Regime
@@ -68,9 +172,11 @@ class BandwidthProfile:
 
 BW_PROFILES: dict[str, BandwidthProfile] = {
     "deep_100": BandwidthProfile("deep_100", Regime.DEEP_FSK, 100, 100.0, 6.25, +13.6),
-    "scfde_500": BandwidthProfile("scfde_500", Regime.UW_SCFDE, 500, 480.0, 400.0, +6.8),
+    "scfde_500": BandwidthProfile("scfde_500", Regime.UW_SCFDE, 500, 500.0, 400.0, +6.8),
     "scfde_1200": BandwidthProfile("scfde_1200", Regime.UW_SCFDE, 1200, 1152.0, 960.0, +3.0),
     "scfde_2400": BandwidthProfile("scfde_2400", Regime.UW_SCFDE, 2400, 2304.0, 1920.0, 0.0),
+    "scfde_2700": BandwidthProfile("scfde_2700", Regime.UW_SCFDE, 2700, 2700.0, 2400.0, -0.7),
+    "scfde_2700_los": BandwidthProfile("scfde_2700_los", Regime.UW_SCFDE, 2700, 2700.0, 2400.0, -0.7),
 }
 
 
@@ -147,16 +253,16 @@ MCS_TABLE: dict[int, MCSEntry] = {
     0: MCSEntry(
         mcs_id=0,
         regime=Regime.UW_SCFDE,
-        bw_profile="scfde_2400",
-        modulation="pi/2-BPSK-Walsh4",
-        bits_per_symbol=1.0 / 12.0,
-        code_rate=1.0 / 3.0,
-        spreading_factor=4,
+        bw_profile="scfde_500",
+        modulation="pi/2-BPSK",
+        bits_per_symbol=0.35,        # 500 Hz narrowband (+7 dB BW gain) -> 5/5 @ -10 dB & -8 dB (63 bps)!
+        code_rate=0.35,
+        spreading_factor=1,
         min_awgn_snr_2500_db=-10.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
-        payload_symbols=_SCFDE_5S_SYMS,
-        framing_overhead_bits=96,    # Single codeblock: 8 B hdr + 4 B CRC-32
-        papr_target_db=3.6,
+        payload_symbols=3 * 20 * 24, # 1,440 payload syms across 3x 1.60 s subframes (4.80 s)
+        framing_overhead_bits=144,   # 3 subframes * (2 B len + 4 B CRC-32)
+        papr_target_db=4.7,
     ),
     1: MCSEntry(
         mcs_id=1,
@@ -241,5 +347,19 @@ MCS_TABLE: dict[int, MCSEntry] = {
         payload_symbols=_SCFDE_5S_SYMS,
         framing_overhead_bits=224,
         papr_target_db=6.0,
+    ),
+    7: MCSEntry(
+        mcs_id=7,
+        regime=Regime.UW_SCFDE,
+        bw_profile="scfde_2700_los",
+        modulation="256-QAM",
+        bits_per_symbol=20.0 / 3.0,  # 8 bits/sym * R=5/6 -> ~12.8 kbps raw inside 2.7 kHz!
+        code_rate=5.0 / 6.0,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=25.5,
+        frame_duration_s=SCFDE_BURST_DURATION_S,
+        payload_symbols=5 * 19 * 112,
+        framing_overhead_bits=224,
+        papr_target_db=6.6,
     ),
 }

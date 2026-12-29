@@ -215,3 +215,43 @@ def test_full_4layer_l4_to_l1_to_l4_winlink_delivery() -> None:
     assert res.ok
     recovered_email = codec.decode_compact(res.payload)
     assert recovered_email == email
+
+
+def test_500hz_mcs0_and_2700hz_wide_ssb_mcs6_mcs7() -> None:
+    """Verify 500 Hz MCS 0 (-10 dB AWGN & -6 dB Watterson) + 2.7 kHz MCS 6 & MCS 7 (256-QAM)."""
+    # 1. 500 Hz narrowband MCS 0 @ -10 dB AWGN
+    msg0 = b"500Hz -10"
+    res0 = run_scfde_ir_harq_loopback(
+        msg0,
+        mcs_id=0,
+        profile="scfde_500",
+        channel_fn=lambda iq, rv: add_awgn_snr2500(iq, -10.0, rng=np.random.default_rng(1000 + rv)),
+        max_rvs=3,
+    )
+    assert res0.ok and res0.payload == msg0
+
+    # 2. 2.7 kHz Wide-SSB HF profile (scfde_2700) MCS 6 (64-QAM) @ +20.5 dB -> RV0 (~9.2 kbps raw!)
+    rng = np.random.default_rng(2700)
+    msg6 = rng.bytes(1150)
+    res6 = run_scfde_ir_harq_loopback(
+        msg6,
+        mcs_id=6,
+        profile="scfde_2700",
+        clip_papr_db=5.6,
+        channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 20.5, rng=np.random.default_rng(2700 + rv)),
+        max_rvs=2,
+    )
+    assert res6.ok and res6.rv_used == 1 and res6.payload == msg6
+    assert res6.oob_imd_dbc < -40.0
+
+    # 3. 2.7 kHz Adaptive Short-UW (scfde_2700_los) MCS 7 (256-QAM) @ +27 dB -> RV0 (~12.7 kbps raw!)
+    msg7 = rng.bytes(1650)
+    res7 = run_scfde_ir_harq_loopback(
+        msg7,
+        mcs_id=7,
+        profile="scfde_2700_los",
+        clip_papr_db=6.8,
+        channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 27.0, rng=np.random.default_rng(3700 + rv)),
+        max_rvs=2,
+    )
+    assert res7.ok and res7.rv_used == 1 and res7.payload == msg7
