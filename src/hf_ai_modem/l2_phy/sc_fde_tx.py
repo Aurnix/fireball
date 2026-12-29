@@ -84,7 +84,7 @@ def apsk_constellation(name: str) -> np.ndarray:
         pts = np.empty(4, dtype=np.complex64)
         for idx, g in enumerate(_gray_order(2)):
             pts[g] = raw[idx]
-    elif key == "8psk":
+    elif key in ("8psk", "8-psk"):
         raw = np.exp(1j * np.arange(8) * (np.pi / 4.0)).astype(np.complex64)
         pts = np.empty(8, dtype=np.complex64)
         for idx, g in enumerate(_gray_order(3)):

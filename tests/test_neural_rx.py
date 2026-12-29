@@ -125,7 +125,7 @@ def test_pinned_phase4_neural_rx_beats_classical_and_is_realtime() -> None:
         return n_iq, nv
 
     res = run_scfde_ir_harq_loopback(
-        msg, mcs_id=2, channel_fn=_ch, max_rvs=2, denoiser=dn, equalizer=eq, turbo_iters=2
+        msg, mcs_id=3, channel_fn=_ch, max_rvs=2, denoiser=dn, equalizer=eq, turbo_iters=2
     )
     assert res.ok and res.payload == msg
 
@@ -151,11 +151,11 @@ def test_gap1_high_snr_bypass_and_mcs6_single_rv_at_20db() -> None:
     cw_16 = add_cw_qrm(cw_16, offset_hz=-350.0, sir_db=-6.0, rng=rng)
     assert not _should_bypass_stage1_denoiser(cw_16, known_noise_var=nv16b)
 
-    # MCS 6 @ +20 dB with denoiser wired must close cleanly on RV0 (1.00x = ~7.14 kbps raw!)
+    # MCS 10 (64-QAM R=5/6) @ +20 dB with denoiser wired must close cleanly on RV0 (~7.21 kbps raw!)
     payload = rng.bytes(950)
     res = run_scfde_ir_harq_loopback(
         payload,
-        mcs_id=6,
+        mcs_id=10,
         channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 20.0, rng=np.random.default_rng(6000 + rv)),
         max_rvs=2,
         clip_papr_db=5.5,
@@ -180,7 +180,7 @@ def test_gap3_interleaver_and_5s_burst_watterson_poor() -> None:
 
     res = run_scfde_5s_burst_interleaved(
         payloads,
-        mcs_id=2,
+        mcs_id=3,
         channel_fn=_chan_poor,
         max_rvs=2,
         interleave_across_subframes=True,

@@ -112,6 +112,21 @@ SCFDE_PROFILES: dict[str, SCFDEProfile] = {
         subframes_per_5s=3,      # 4.80 s inside 5 s burst
         max_clip_bw_hz=500.0,
     ),
+    # 1.2 kHz mid-narrowband SC-FDE (+3.0 dB PSD gain vs 2400 Hz -> fills -7..-5 dB smoothly!)
+    "scfde_1200": SCFDEProfile(
+        name="scfde_1200",
+        sps=10,                  # 960 Bd exact @ 9600 Hz
+        rrc_alpha=0.20,          # 1152 Hz occupied BW
+        rrc_span_syms=12,
+        block_syms=48,           # 50.0 ms/block
+        uw_guard_syms=3,         # 3.13 ms multipath guard!
+        uw_pilot_syms=5,         # Chu-5 CAZAC pilot
+        preamble_half_len=64,    # 133 ms coherent sync (+28 dB gain)
+        preamble_cp_len=8,
+        blocks_per_subframe=19,  # 0.95 s payload (760 syms)
+        subframes_per_5s=5,
+        max_clip_bw_hz=1200.0,
+    ),
     # Standard 2.4 kHz SSB passband (fits every legacy 2.4 kHz HF transceiver)
     "scfde_2400": SCFDEProfile(
         name="scfde_2400",
@@ -216,7 +231,8 @@ class MCSEntry:
         return self.raw_payload_bits / cycle_s
 
 
-# Unified MCS Ladder: -2 (Deep 100 Hz -27 dB) through +6 (2400 Hz 64-APSK +20 dB)
+# Unified 14-Rung Zero-Gap MCS Ladder: -2 (Deep 100 Hz -26 dB) through +11 (2.7 kHz 256-QAM +27 dB)
+# Fits natively in our 4-bit CSITelemetry field (-2 .. +13) with 2-3 dB spacing across 53 dB!
 _SCFDE_5S_SYMS = SCFDE_BURST_BLOCKS * SCFDE_DATA_SYMS  # 8,360 payload symbols
 
 MCS_TABLE: dict[int, MCSEntry] = {
@@ -224,11 +240,11 @@ MCS_TABLE: dict[int, MCSEntry] = {
         mcs_id=-2,
         regime=Regime.DEEP_FSK,
         bw_profile="deep_100",
-        modulation="16-FSK",
-        bits_per_symbol=4.0 / 3.0,   # 4 coded bits/sym * R=1/3 -> 104 bits -> 88 payload bits (11 B)
+        modulation="32-FSK",
+        bits_per_symbol=4.0 / 3.0,   # 7 B payload / 13.7 s slot (-26..-22 dB w/ 1-4 slot stack)
         code_rate=1.0 / 3.0,
         spreading_factor=1,
-        min_awgn_snr_2500_db=-22.0,  # -25 dB @ 2-slot, -27 dB @ 4-slot stack
+        min_awgn_snr_2500_db=-22.0,
         frame_duration_s=DEEP_FSK_SLOT_DURATION_S,
         payload_symbols=DEEP_FSK_DATA_SYMS,
         framing_overhead_bits=16,    # CRC-16 + OSD-2
@@ -240,7 +256,7 @@ MCS_TABLE: dict[int, MCSEntry] = {
         regime=Regime.DEEP_FSK,
         bw_profile="deep_100",
         modulation="16-FSK",
-        bits_per_symbol=2.0,         # 4 coded bits/sym * R=1/2 -> 156 bits -> 140 bits (17-18 B)
+        bits_per_symbol=2.0,         # 13 B payload / 14.0 s slot (-20..-14 dB)
         code_rate=0.5,
         spreading_factor=1,
         min_awgn_snr_2500_db=-20.0,
@@ -255,52 +271,52 @@ MCS_TABLE: dict[int, MCSEntry] = {
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_500",
         modulation="pi/2-BPSK",
-        bits_per_symbol=0.35,        # 500 Hz narrowband (+7 dB BW gain) -> 5/5 @ -10 dB & -8 dB (63 bps)!
+        bits_per_symbol=0.35,        # 500 Hz narrowband (+7 dB BW gain) -> closes -12..-8 dB (57 bps)!
         code_rate=0.35,
         spreading_factor=1,
         min_awgn_snr_2500_db=-10.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
-        payload_symbols=3 * 20 * 24, # 1,440 payload syms across 3x 1.60 s subframes (4.80 s)
-        framing_overhead_bits=144,   # 3 subframes * (2 B len + 4 B CRC-32)
+        payload_symbols=3 * 20 * 24, # 1,440 syms across 3x 1.60 s subframes
+        framing_overhead_bits=144,
         papr_target_db=4.7,
     ),
     1: MCSEntry(
         mcs_id=1,
         regime=Regime.UW_SCFDE,
-        bw_profile="scfde_2400",
-        modulation="pi/2-BPSK-Rep2",
-        bits_per_symbol=1.0 / 6.0,
-        code_rate=1.0 / 3.0,
-        spreading_factor=2,
-        min_awgn_snr_2500_db=-5.0,
+        bw_profile="scfde_1200",
+        modulation="pi/2-BPSK",
+        bits_per_symbol=0.45,        # 1.2 kHz (+3 dB BW gain) -> fills -6..-4 dB (~290 bps raw)!
+        code_rate=0.45,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=-6.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
-        payload_symbols=_SCFDE_5S_SYMS,
-        framing_overhead_bits=96,
-        papr_target_db=3.6,
+        payload_symbols=5 * 19 * 40, # 3,800 syms across 5 subframes
+        framing_overhead_bits=224,
+        papr_target_db=3.8,
     ),
     2: MCSEntry(
         mcs_id=2,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2400",
-        modulation="pi/4-QPSK",
-        bits_per_symbol=0.80,
-        code_rate=0.40,
+        modulation="pi/2-BPSK",
+        bits_per_symbol=0.38,        # 2.4 kHz un-repeated BPSK R=0.38 -> closes -3 dB @ 1.0x RV (~515 bps)!
+        code_rate=0.38,
         spreading_factor=1,
-        min_awgn_snr_2500_db=0.0,
+        min_awgn_snr_2500_db=-3.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
         payload_symbols=_SCFDE_5S_SYMS,
-        framing_overhead_bits=224,   # 5 subframes * CRC-32 + 8 B burst hdr
-        papr_target_db=3.8,
+        framing_overhead_bits=224,
+        papr_target_db=3.6,
     ),
     3: MCSEntry(
         mcs_id=3,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2400",
         modulation="pi/4-QPSK",
-        bits_per_symbol=4.0 / 3.0,
-        code_rate=2.0 / 3.0,
+        bits_per_symbol=0.80,        # 2.4 kHz QPSK R=0.40 -> 0 dB workhorse (1.11 kbps raw)
+        code_rate=0.40,
         spreading_factor=1,
-        min_awgn_snr_2500_db=5.0,
+        min_awgn_snr_2500_db=0.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
         payload_symbols=_SCFDE_5S_SYMS,
         framing_overhead_bits=224,
@@ -310,22 +326,64 @@ MCS_TABLE: dict[int, MCSEntry] = {
         mcs_id=4,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2400",
-        modulation="16-APSK",
-        bits_per_symbol=8.0 / 3.0,
-        code_rate=2.0 / 3.0,
+        modulation="pi/4-QPSK",
+        bits_per_symbol=1.20,        # 2.4 kHz QPSK R=0.60 -> fills +2.5..+4.5 dB (~1.69 kbps raw)!
+        code_rate=0.60,
         spreading_factor=1,
-        min_awgn_snr_2500_db=10.0,
+        min_awgn_snr_2500_db=3.0,
         frame_duration_s=SCFDE_BURST_DURATION_S,
         payload_symbols=_SCFDE_5S_SYMS,
         framing_overhead_bits=224,
-        papr_target_db=5.2,
+        papr_target_db=3.8,
     ),
     5: MCSEntry(
         mcs_id=5,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2400",
+        modulation="8-PSK",
+        bits_per_symbol=1.65,        # 2.4 kHz Gray 8-PSK R=0.55 -> fills +5.5..+7.5 dB (~2.35 kbps raw)!
+        code_rate=0.55,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=5.5,
+        frame_duration_s=SCFDE_BURST_DURATION_S,
+        payload_symbols=_SCFDE_5S_SYMS,
+        framing_overhead_bits=224,
+        papr_target_db=4.0,
+    ),
+    6: MCSEntry(
+        mcs_id=6,
+        regime=Regime.UW_SCFDE,
+        bw_profile="scfde_2400",
+        modulation="16-APSK",
+        bits_per_symbol=2.16,        # 2.4 kHz 16-APSK R=0.54 -> fills +8..+10.5 dB (~3.10 kbps raw)!
+        code_rate=0.54,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=8.5,
+        frame_duration_s=SCFDE_BURST_DURATION_S,
+        payload_symbols=_SCFDE_5S_SYMS,
+        framing_overhead_bits=224,
+        papr_target_db=5.0,
+    ),
+    7: MCSEntry(
+        mcs_id=7,
+        regime=Regime.UW_SCFDE,
+        bw_profile="scfde_2400",
+        modulation="16-APSK",
+        bits_per_symbol=2.72,        # 2.4 kHz 16-APSK R=0.68 -> +11.5..+14 dB (~3.90 kbps raw)
+        code_rate=0.68,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=11.5,
+        frame_duration_s=SCFDE_BURST_DURATION_S,
+        payload_symbols=_SCFDE_5S_SYMS,
+        framing_overhead_bits=224,
+        papr_target_db=5.2,
+    ),
+    8: MCSEntry(
+        mcs_id=8,
+        regime=Regime.UW_SCFDE,
+        bw_profile="scfde_2400",
         modulation="32-APSK",
-        bits_per_symbol=3.75,
+        bits_per_symbol=3.75,        # 2.4 kHz 32-APSK R=0.75 -> +15..+17 dB (5.40 kbps raw)
         code_rate=0.75,
         spreading_factor=1,
         min_awgn_snr_2500_db=15.0,
@@ -334,12 +392,26 @@ MCS_TABLE: dict[int, MCSEntry] = {
         framing_overhead_bits=224,
         papr_target_db=5.5,
     ),
-    6: MCSEntry(
-        mcs_id=6,
+    9: MCSEntry(
+        mcs_id=9,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2400",
-        modulation="64-APSK",
-        bits_per_symbol=5.0,
+        modulation="64-QAM",
+        bits_per_symbol=4.32,        # 2.4 kHz 64-QAM R=0.72 -> fills +17.5..+19.5 dB (~6.20 kbps raw)!
+        code_rate=0.72,
+        spreading_factor=1,
+        min_awgn_snr_2500_db=17.5,
+        frame_duration_s=SCFDE_BURST_DURATION_S,
+        payload_symbols=_SCFDE_5S_SYMS,
+        framing_overhead_bits=224,
+        papr_target_db=5.8,
+    ),
+    10: MCSEntry(
+        mcs_id=10,
+        regime=Regime.UW_SCFDE,
+        bw_profile="scfde_2400",
+        modulation="64-QAM",
+        bits_per_symbol=5.0,         # 2.4 kHz 64-QAM R=5/6 -> +20 dB (7.21 kbps in 2.4k / 9.8k in 2.7k!)
         code_rate=5.0 / 6.0,
         spreading_factor=1,
         min_awgn_snr_2500_db=20.0,
@@ -348,18 +420,18 @@ MCS_TABLE: dict[int, MCSEntry] = {
         framing_overhead_bits=224,
         papr_target_db=6.0,
     ),
-    7: MCSEntry(
-        mcs_id=7,
+    11: MCSEntry(
+        mcs_id=11,
         regime=Regime.UW_SCFDE,
         bw_profile="scfde_2700_los",
         modulation="256-QAM",
-        bits_per_symbol=20.0 / 3.0,  # 8 bits/sym * R=5/6 -> ~12.8 kbps raw inside 2.7 kHz!
+        bits_per_symbol=20.0 / 3.0,  # 2.7 kHz-LOS 256-QAM R=5/6 -> +27 dB (13.1 kbps raw!)
         code_rate=5.0 / 6.0,
         spreading_factor=1,
-        min_awgn_snr_2500_db=25.5,
+        min_awgn_snr_2500_db=26.5,
         frame_duration_s=SCFDE_BURST_DURATION_S,
         payload_symbols=5 * 19 * 112,
         framing_overhead_bits=224,
-        papr_target_db=6.6,
+        papr_target_db=6.8,
     ),
 }

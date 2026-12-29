@@ -107,7 +107,7 @@ def test_scfde_loopback_watterson_moderate_ssb_cfo_sfo() -> None:
 
     res = run_scfde_ir_harq_loopback(
         payload,
-        mcs_id=2,  # pi/4-QPSK R=0.40
+        mcs_id=3,  # pi/4-QPSK R=0.40
         channel_fn=_chan,
         blocks_per_codeword=19,
         max_rvs=3,
@@ -123,7 +123,7 @@ def test_scfde_loopback_watterson_moderate_ssb_cfo_sfo() -> None:
         drifted = apply_cfo_sfo(tx_iq, cfo_hz=-20.0, sfo_ppm=100.0)
         return add_awgn_snr2500(drifted, snr_2500_db=8.0, rng=np.random.default_rng(600 + rv))
 
-    res_sfo = run_scfde_ir_harq_loopback(payload, mcs_id=2, channel_fn=_chan_sfo_awgn, max_rvs=2)
+    res_sfo = run_scfde_ir_harq_loopback(payload, mcs_id=3, channel_fn=_chan_sfo_awgn, max_rvs=2)
     assert res_sfo.ok and res_sfo.payload == payload
     assert res_sfo.diag is not None
     assert abs(res_sfo.diag.sfo_est_ppm - 100.0) < 25.0
@@ -142,7 +142,7 @@ def test_scfde_cauchy_blanker_and_noise_whitening_under_qrn_and_cw_qrm() -> None
 
     res_strong = run_scfde_ir_harq_loopback(
         payload,
-        mcs_id=2,
+        mcs_id=3,
         channel_fn=_chan_qrn_cw,
         blocks_per_codeword=19,
         max_rvs=2,
@@ -211,14 +211,14 @@ def test_full_4layer_l4_to_l1_to_l4_winlink_delivery() -> None:
         )
         return add_awgn_snr2500(faded, snr_2500_db=4.0, rng=np.random.default_rng(888 + rv))
 
-    res = run_scfde_ir_harq_loopback(compressed, mcs_id=2, channel_fn=_chan, max_rvs=3)
+    res = run_scfde_ir_harq_loopback(compressed, mcs_id=3, channel_fn=_chan, max_rvs=3)
     assert res.ok
     recovered_email = codec.decode_compact(res.payload)
     assert recovered_email == email
 
 
 def test_500hz_mcs0_and_2700hz_wide_ssb_mcs6_mcs7() -> None:
-    """Verify 500 Hz MCS 0 (-10 dB AWGN & -6 dB Watterson) + 2.7 kHz MCS 6 & MCS 7 (256-QAM)."""
+    """Verify 500 Hz MCS 0, 1.2 kHz MCS 1, 2.7 kHz MCS 10 (64-QAM) & MCS 11 (256-QAM)."""
     # 1. 500 Hz narrowband MCS 0 @ -10 dB AWGN
     msg0 = b"500Hz -10"
     res0 = run_scfde_ir_harq_loopback(
@@ -230,12 +230,23 @@ def test_500hz_mcs0_and_2700hz_wide_ssb_mcs6_mcs7() -> None:
     )
     assert res0.ok and res0.payload == msg0
 
-    # 2. 2.7 kHz Wide-SSB HF profile (scfde_2700) MCS 6 (64-QAM) @ +20.5 dB -> RV0 (~9.2 kbps raw!)
+    # 1b. 1.2 kHz mid-narrowband MCS 1 @ -5 dB AWGN (~300 bps raw!)
+    msg1 = b"1.2 kHz -5 dB gap filler!"
+    res1 = run_scfde_ir_harq_loopback(
+        msg1,
+        mcs_id=1,
+        profile="scfde_1200",
+        channel_fn=lambda iq, rv: add_awgn_snr2500(iq, -5.0, rng=np.random.default_rng(1100 + rv)),
+        max_rvs=2,
+    )
+    assert res1.ok and res1.payload == msg1
+
+    # 2. 2.7 kHz Wide-SSB HF profile (scfde_2700) MCS 10 (64-QAM) @ +20.5 dB -> RV0 (~9.2 kbps raw!)
     rng = np.random.default_rng(2700)
     msg6 = rng.bytes(1150)
     res6 = run_scfde_ir_harq_loopback(
         msg6,
-        mcs_id=6,
+        mcs_id=10,
         profile="scfde_2700",
         clip_papr_db=5.6,
         channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 20.5, rng=np.random.default_rng(2700 + rv)),
@@ -244,11 +255,11 @@ def test_500hz_mcs0_and_2700hz_wide_ssb_mcs6_mcs7() -> None:
     assert res6.ok and res6.rv_used == 1 and res6.payload == msg6
     assert res6.oob_imd_dbc < -40.0
 
-    # 3. 2.7 kHz Adaptive Short-UW (scfde_2700_los) MCS 7 (256-QAM) @ +27 dB -> RV0 (~12.7 kbps raw!)
+    # 3. 2.7 kHz Adaptive Short-UW (scfde_2700_los) MCS 11 (256-QAM) @ +27 dB -> RV0 (~13.1 kbps raw!)
     msg7 = rng.bytes(1650)
     res7 = run_scfde_ir_harq_loopback(
         msg7,
-        mcs_id=7,
+        mcs_id=11,
         profile="scfde_2700_los",
         clip_papr_db=6.8,
         channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 27.0, rng=np.random.default_rng(3700 + rv)),

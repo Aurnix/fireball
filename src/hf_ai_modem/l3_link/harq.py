@@ -41,8 +41,9 @@ def recommend_mcs(
     current_mcs: int,
     *,
     margin_db: float = 1.5,
+    max_mcs: int = 10,
 ) -> int:
-    """Select next MCS (-2..6) with hysteresis around the SC-FDE <-> Deep Floor handoff."""
+    """Select next MCS (-2..11) with hysteresis around the SC-FDE <-> Deep Floor handoff."""
     # Hysteresis boundary between Regime A (SC-FDE) and Regime B (Deep 100 Hz)
     if current_mcs >= 0 and snr_2500_db < -10.0:
         return -1 if snr_2500_db >= -21.0 else -2
@@ -50,20 +51,23 @@ def recommend_mcs(
         return -1 if snr_2500_db >= -21.0 else -2
 
     eff = snr_2500_db - margin_db
-    if eff >= 20.0:
-        return 6
-    if eff >= 15.0:
-        return 5
-    if eff >= 10.0:
-        return 4
-    if eff >= 5.0:
-        return 3
-    if eff >= 0.0:
-        return 2
-    if eff >= -5.0:
-        return 1
-    if eff >= -10.0:
-        return 0
+    thresholds = (
+        (26.5, 11),
+        (20.0, 10),
+        (17.5, 9),
+        (15.0, 8),
+        (11.5, 7),
+        (8.5, 6),
+        (5.5, 5),
+        (3.0, 4),
+        (0.0, 3),
+        (-3.0, 2),
+        (-6.0, 1),
+        (-10.0, 0),
+    )
+    for thr, mcs in thresholds:
+        if mcs <= max_mcs and eff >= thr:
+            return mcs
     return -1 if snr_2500_db >= -21.0 else -2
 
 
