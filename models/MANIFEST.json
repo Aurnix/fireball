@@ -61,6 +61,39 @@
       "file": "models/zstd_hf_dict.bin",
       "size_bytes": 32768,
       "sha256": "3fd8c90ffd907f1e747314465267fa40e5c3bbd0f0e038638bd35bade44d7c0b"
+    },
+    "l4_task_vectors": {
+      "status": "trained_verified",
+      "presets": {
+        "prose": {
+          "file": "models/tv_prose.hftv",
+          "size_bytes": 338404,
+          "r_layer": 8,
+          "r_embed": 16,
+          "sha256": "4eaf6f38ec904ad3bb56077b726d5d99fb7f29020dd136ec3549963a0b3b2e75"
+        },
+        "code": {
+          "file": "models/tv_code.hftv",
+          "size_bytes": 338403,
+          "r_layer": 8,
+          "r_embed": 16,
+          "sha256": "fe1bb9b892533df325ea7e22ebc5907aa81b2a973d05a2f76d781b1f6e08679a"
+        },
+        "hf_winlink": {
+          "file": "models/tv_hf_winlink.hftv",
+          "size_bytes": 338409,
+          "r_layer": 8,
+          "r_embed": 16,
+          "sha256": "e0b51edbc6bbafd564857b41e2a702be4f5c176099ff978811453d29eede8310"
+        },
+        "json_telem": {
+          "file": "models/tv_json_telem.hftv",
+          "size_bytes": 338409,
+          "r_layer": 8,
+          "r_embed": 16,
+          "sha256": "ca35dbf8bdc2e2a181ce1af2504e160e032d4fa92d3eea66717d66ea8ce006bc"
+        }
+      }
     }
   }
 }

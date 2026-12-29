@@ -215,3 +215,57 @@ def test_deterministic_online_fast_weights_roundtrip_and_gain() -> None:
     ):
         wire = tx.encode_turn(turn)
         assert rx.decode_turn(wire) == turn
+
+
+def test_pure_integer_task_vectors_merge_and_arithmetic(tmp_path: Path) -> None:
+    """Verify .hftv save/load SHA-256, pure-int multi-vector merge, blending & negation."""
+    from hf_ai_modem.l4_codec.task_vectors import (
+        TaskVectorInt8,
+        extract_task_vector_from_torch,
+        merge_task_vectors_int8,
+    )
+
+    torch.manual_seed(17)
+    base_fp = HFRWKVTorch(vocab_size=320, d_model=32, d_ff=64, n_layers=2).eval()
+    ft_fp = HFRWKVTorch(vocab_size=320, d_model=32, d_ff=64, n_layers=2).eval()
+    ft_fp.load_state_dict(base_fp.state_dict())
+    with torch.no_grad():
+        for p in ft_fp.parameters():
+            p.add_(0.02 * torch.randn_like(p))
+
+    base_w = export_torch_to_int8(base_fp)
+    tv = extract_task_vector_from_torch(base_fp, ft_fp, name="demo", r_layer=4, r_embed=6)
+    p_tv = tmp_path / "demo.hftv"
+    sha = tv.save(p_tv)
+    tv2 = TaskVectorInt8.load(p_tv, expected_sha256=sha)
+
+    # Pure-integer merge must be strictly deterministic and non-trivial
+    m1 = merge_task_vectors_int8(base_w, [(256, tv2)])
+    m2 = merge_task_vectors_int8(base_w, [(256, tv2)])
+    assert np.array_equal(m1.embed_i8, m2.embed_i8)
+    assert np.array_equal(m1.embed_scale_q16, m2.embed_scale_q16)
+    assert not np.array_equal(m1.embed_i8, base_w.embed_i8)
+
+    # Negation + addition cancels cleanly to zero delta
+    m_cancel = merge_task_vectors_int8(base_w, [(128, tv2), (-128, tv2)])
+    assert np.array_equal(m_cancel.embed_i8, base_w.embed_i8)
+
+    # If trained task vectors exist locally, verify pinned JSON specialist improves over base!
+    root = Path(__file__).resolve().parents[1]
+    tv_json_p = root / "models" / "tv_json_telem.hftv"
+    w_p = root / "models" / "hf_rwkv_l4_lite.hfrwkv"
+    t_p = root / "models" / "tokenizer_bpe4k.json"
+    if tv_json_p.exists() and w_p.exists() and t_p.exists():
+        bw = HFRWKVWeightsInt8.load(w_p)
+        tok = ByteBPETokenizer.load(t_p)
+        tv_js = TaskVectorInt8.load(tv_json_p)
+        wj = merge_task_vectors_int8(bw, [(256, tv_js)])
+        js = b"\n".join(
+            f'{{"ts":{1735420800+i*30},"call":"K6PGV","snr":{i:.1f},"ok":true}}'.encode()
+            for i in range(12)
+        )
+        c_base = EmbeddedL4Codec(bw, tok, use_fast_weights=False)
+        c_js = EmbeddedL4Codec(wj, tok, use_fast_weights=False)
+        pkt = c_js.encode_compact(js)
+        assert c_js.decode_compact(pkt) == js
+        assert len(pkt) < len(c_base.encode_compact(js))

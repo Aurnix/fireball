@@ -12,6 +12,12 @@ from .range_coder import (
 )
 from .rwkv_int8 import HFRWKVInt8Model, HFRWKVWeightsInt8, lut_tables_sha256
 from .session import EmbeddedL4Codec, QSOContextSession
+from .task_vectors import (
+    LowRankDeltaInt8,
+    TaskVectorInt8,
+    extract_task_vector_from_torch,
+    merge_task_vectors_int8,
+)
 from .tokenizer import ByteBPETokenizer, EOS_TOKEN_ID
 
 __all__ = [
@@ -28,9 +34,13 @@ __all__ = [
     "IntegerArithmeticEncoder",
     "IntegerCopyCache",
     "IntegerFastWeights",
+    "LowRankDeltaInt8",
     "QSOContextSession",
+    "TaskVectorInt8",
     "counts_to_cdf",
     "decode_frame",
     "encode_frame",
+    "extract_task_vector_from_torch",
     "lut_tables_sha256",
+    "merge_task_vectors_int8",
 ]
