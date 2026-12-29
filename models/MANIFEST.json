@@ -4,7 +4,7 @@
   "fcc_compliance_note": "Every normative on-air model weight file MUST be pinned here by exact SHA-256 hash and public source URL per 47 CFR 97.309(a)(4).",
   "models": {
     "l4_embedded_0x01": {
-      "status": "pending_phase_1",
+      "status": "trained_verified",
       "codec_id": "0x01",
       "target": "x6100_armv7_neon",
       "quantization": "int8_weights_int32_acc_lut_softmax",
@@ -12,7 +12,19 @@
       "max_ms_per_token_a7": 8.0,
       "source_url": null,
       "commit": null,
-      "sha256": null
+      "sha256": "4064a38b531bf83b96ee7b885736c658626040f796e2138a2d162bc97e1cfbaf",
+      "architecture": "HF-RWKV-INT8 (Token-Shifted RG-LRU + ReLU2 ChannelMix + RMSNorm)",
+      "file": "models/hf_rwkv_l4_lite.hfrwkv",
+      "size_bytes": 3100616,
+      "params": 3011776,
+      "d_model": 192,
+      "d_ff": 384,
+      "n_layers": 6,
+      "vocab_size": 4096,
+      "val_bpb_fp32": 1.4051,
+      "lut_sha256": "e4f63b08166df6b169a5e94438e20c9f5aed5a96be2c58c5304572683416e61f",
+      "tokenizer_file": "models/tokenizer_bpe4k.json",
+      "tokenizer_sha256": "3c3b11dfc94a6b9813165d0a927974b5ed04e48a73a68e018dce4b59842053ac"
     },
     "l4_full_0x04": {
       "status": "pending_phase_1",
@@ -36,6 +48,13 @@
       "max_params": 120000,
       "quantization": "int8_depthwise_separable",
       "sha256": null
+    },
+    "l4_zstd_hf_dict_0x03": {
+      "status": "trained_verified",
+      "codec_id": "0x03",
+      "file": "models/zstd_hf_dict.bin",
+      "size_bytes": 32768,
+      "sha256": "3fd8c90ffd907f1e747314465267fa40e5c3bbd0f0e038638bd35bade44d7c0b"
     }
   }
 }

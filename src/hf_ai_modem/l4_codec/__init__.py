@@ -1,5 +1,6 @@
 """Layer 4: Cross-platform bit-exact deterministic integer semantic codec."""
 
+from .copy_cache import IntegerCopyCache
 from .framing import DecodedFrame, FrameHeader, decode_frame, encode_frame
 from .range_coder import (
     CDF_BITS,
@@ -8,15 +9,26 @@ from .range_coder import (
     IntegerArithmeticEncoder,
     counts_to_cdf,
 )
+from .rwkv_int8 import HFRWKVInt8Model, HFRWKVWeightsInt8, lut_tables_sha256
+from .session import EmbeddedL4Codec, QSOContextSession
+from .tokenizer import ByteBPETokenizer, EOS_TOKEN_ID
 
 __all__ = [
+    "ByteBPETokenizer",
     "CDF_BITS",
     "CDF_TOTAL",
     "DecodedFrame",
+    "EOS_TOKEN_ID",
+    "EmbeddedL4Codec",
     "FrameHeader",
+    "HFRWKVInt8Model",
+    "HFRWKVWeightsInt8",
     "IntegerArithmeticDecoder",
     "IntegerArithmeticEncoder",
+    "IntegerCopyCache",
+    "QSOContextSession",
     "counts_to_cdf",
     "decode_frame",
     "encode_frame",
+    "lut_tables_sha256",
 ]

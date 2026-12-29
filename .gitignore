@@ -10,11 +10,13 @@ build/
 .venv/
 venv/
 models/*.bin
+models/*.hfrwkv
 models/*.safetensors
 models/*.gguf
 models/*.pt
 !models/MANIFEST.json
-data/captures/
+!models/tokenizer_bpe4k.json
+data/
 *.wav
 *.iq
 *.raw
