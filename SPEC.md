@@ -79,11 +79,11 @@ All SNR figures are standardized to **$\text{SNR}_{2500\text{ Hz}}$** (WSJT-X / 
 ### 3.1 Regime A — UW-SC-FDE (2400 Hz Profile: −10 dB to +20 dB)
 * **Symbol rate:** $f_s = 1920\text{ sym/s}$, RRC $\alpha = 0.20 \Rightarrow 2304\text{ Hz}$ occupied BW centered at $1500\text{ Hz}$ ($348\text{–}2652\text{ Hz}$, leaving $48\text{ Hz}$ skirt margin inside 300–2700 Hz).
 * **Block ($N = 96$ symbols = 50.0 ms exact):**
-  * **8-symbol Chu Unique Word:** $u[k] = e^{j\pi k^2 / 8}$ ($k = 0\dots 7$). Exact **0.0 dB PAPR**, flat spectrum, **4.17 ms** multipath guard, and continuous pilot every 50 ms for Doppler, CFO, and sample-clock offset (SFO) tracking.
-  * **88 payload symbols** per block (91.7% raw symbol efficiency, zero separate pilot blocks).
+  * **12-symbol Cyclic-Prefixed Chu Unique Word:** `[chu8[-4:], chu8]` ($4$-sym multipath prefix + $8$-sym Chu CAZAC $e^{j\pi k^2 / 8}$). Exact **0.0 dB PAPR**, flat spectrum, **6.25 ms** cyclic guard, and **100% ISI-free 8-tap channel impulse response estimation** up to 2.08 ms multipath every 50 ms (plus continuous CFO/SFO tracking).
+  * **84 payload symbols** per block (87.5% raw symbol efficiency, zero separate pilot blocks).
 * **5.0-Second Standard Burst:**
-  * Sync preamble (~75 ms CAZAC) + Plaintext Robust Header (~125 ms: callsign/SID, MCS, RV, Codec ID, sub-frame count, CRC-16, OSD-2 decoded down to −12 dB) + closing UW (4.2 ms) = ~205 ms.
-  * **95 payload blocks (4.75 s) = 8,360 payload symbols**, partitioned into **5 independent LDPC sub-frames** (19 blocks = 0.95 s = 1,672 symbols each, per-subframe CRC-32).
+  * Sync preamble (~71 ms 2× PN-modulated Chu-64 for zero range-Doppler ambiguity) + Plaintext Robust Header (~125 ms) + closing UW (6.25 ms) = ~205 ms.
+  * **95 payload blocks (4.75 s) = 7,980 payload symbols**, partitioned into **5 independent LDPC sub-frames** (19 blocks = 0.95 s = 1,596 symbols each, per-subframe CRC-32).
   * With X6100 T/R turnaround (~150 ms × 2) + ~250 ms robust ACK ≈ 550 ms overhead → **~90% sustained airtime efficiency**.
 * **Narrower SC-FDE Profiles (QRM dodge / PSD boost):**
   * `1200 Hz`: $f_s = 960\text{ sym/s}$ (1152 Hz BW, +3.0 dB in-band PSD).
@@ -91,11 +91,11 @@ All SNR figures are standardized to **$\text{SNR}_{2500\text{ Hz}}$** (WSJT-X / 
 
 ### 3.2 Regime B — Narrowband Deep Floor (100 Hz Profile: −12 dB to −27 dB)
 * **Why switch regimes below −10 dB:** At −20 dB in 2500 Hz, per-symbol SNR at 1920 Bd is −18.8 dB and an 8-symbol UW integrates to −9.8 dB — too buried for multipath channel estimation. Concentrating 5–10 W into **100 Hz** boosts in-band SNR by **+14 dB**, eliminates PAPR (**0.0 dB**), and stays narrower than HF's coherence bandwidth (flat fading → zero equalizer).
-* **Waveform:** Continuous-phase **16-FSK**, $\Delta f = 6.25\text{ Hz}$ tone spacing ($16 \times 6.25 = 100\text{ Hz}$ BW), $T_s = 160\text{ ms}$ per symbol (4 coded bits/sym), centered on a negotiated clear offset inside 300–2700 Hz.
-* **15.0-Second Frame Geometry (14.4 s RF = 90 symbols):**
-  * **12 Costas-style sync symbols** (4+4+4 distributed for time/freq/drift lock) + **78 data symbols = 312 coded bits**.
-  * **CRC-16 + OSD-2** (out-of-sample parity z-score gate, zero false decodes).
-  * **Multi-Slot Stacking (`MCS -2`):** Unresolved frames accumulate soft LLRs / Neyman-Pearson tone powers across **2 to 4 consecutive 15 s frames (30–60 s)**, pushing sensitivity down to **−27 dB** — mirroring `x6100-turbo`'s `turbo_deep.c` Super-FT8.
+* **Waveforms (both strictly 100 Hz BW, 0.0 dB PAPR, 14.4 s RF inside a 15.0 s slot):**
+  * **`MCS -1` (−12 to −21 dB):** Continuous-phase **16-FSK**, $\Delta f = 6.25\text{ Hz}$, $T_s = 160\text{ ms}$ (12 Costas sync + 78 data = 312 coded bits, `K = 128`, 13 B payload).
+  * **`MCS -2` (−21 to −27 dB):** Continuous-phase **32-FSK**, $\Delta f = 3.125\text{ Hz}$, $T_s = 320\text{ ms}$ (6 sync + 39 data = 195 coded bits, `K = 80`, 7 B payload; doubling integration + 32-ary orthogonal modulation buys +2.3 dB inside the exact same 100 Hz BW).
+* **CRC-16 + BP-Assisted OSD-2 + Neyman-Pearson Power Stacking:**
+  * Unresolved frames accumulate `(n_data, M)` matched-filter **tone power matrices** across **2–4 slots (30–60 s)** *before* exact `logsumexp` LLR extraction, with an out-of-sample parity z-score gate ($z \ge 3.2$) eliminating CRC-16 OSD false decodes down to **−26 / −27 dB**.
 * **Hysteresis Handoff:** Drop `MCS 0 → MCS -1` when CSI reports $\text{SNR}_{2500} < -10\text{ dB}$ or after 2 failed MCS 0 bursts; climb `MCS -1 → 500 Hz SC-FDE` when $\text{SNR}_{2500} > -8\text{ dB}$.
 
 ### 3.3 Unified Performance Table (AWGN Reference, $\text{SNR}_{2500\text{ Hz}}$)

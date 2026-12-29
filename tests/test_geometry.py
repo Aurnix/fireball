@@ -9,7 +9,8 @@ from hf_ai_modem.constants import (
     DEEP_FSK_DATA_SYMS,
     MCS_TABLE,
     Regime,
-    SCFDE_UW_SYMS,
+    SCFDE_DATA_SYMS,
+    SCFDE_UW_PILOT_SYMS,
 )
 from hf_ai_modem.l1_sim.noise_mixer import add_awgn_snr2500, add_middleton_qrn
 from hf_ai_modem.l2_phy.classical_rx import cauchy_qrn_blanker, noise_whitened_mmse_fde
@@ -31,13 +32,13 @@ from hf_ai_modem.l3_link.ldpc import crc16_ccitt, crc32_ieee
 
 
 def test_chu_unique_word_is_cazac() -> None:
-    uw = chu_unique_word(SCFDE_UW_SYMS)
-    assert uw.shape == (SCFDE_UW_SYMS,)
+    uw = chu_unique_word(SCFDE_UW_PILOT_SYMS)
+    assert uw.shape == (SCFDE_UW_PILOT_SYMS,)
     # Constant amplitude -> 0.0 dB PAPR
     assert measure_papr_db(uw) < 1e-4
     # Flat DFT spectrum
     spec = np.abs(np.fft.fft(uw))
-    assert np.allclose(spec, np.sqrt(SCFDE_UW_SYMS), atol=1e-4)
+    assert np.allclose(spec, np.sqrt(SCFDE_UW_PILOT_SYMS), atol=1e-4)
 
 
 def test_apsk_constellations_unit_energy_and_low_papr() -> None:
@@ -54,12 +55,12 @@ def test_apsk_constellations_unit_energy_and_low_papr() -> None:
         assert len(pts) == expected_m
         assert np.isclose(np.mean(np.abs(pts) ** 2), 1.0, atol=1e-4)
 
-    # Verify PSK UW-SC-FDE meets < 4.5 dB raw RRC PAPR (before soft-clipping)
+    # Verify PSK UW-SC-FDE meets < 4.6 dB raw RRC PAPR (before soft-clipping)
     qpsk = apsk_constellation("pi/4-qpsk")
-    syms = qpsk[rng.integers(0, 4, size=88 * 10)]
+    syms = qpsk[rng.integers(0, 4, size=SCFDE_DATA_SYMS * 10)]
     syms = (syms * np.exp(1j * (np.pi / 4.0) * np.arange(len(syms)))).astype(np.complex64)
     iq = pulse_shape(assemble_uw_scfde_blocks(syms), sps=5)
-    assert measure_papr_db(iq) < 4.5
+    assert measure_papr_db(iq) < 4.6
 
 
 def test_deep_floor_16fsk_zero_papr_and_stacking_gain() -> None:

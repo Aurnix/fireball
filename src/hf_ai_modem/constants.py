@@ -24,11 +24,13 @@ X6100_TURNAROUND_S: float = 0.55
 SCFDE_2400_FS_SYM: float = 1920.0
 SCFDE_RRC_ALPHA: float = 0.20
 SCFDE_BLOCK_SYMS: int = 96          # 50.0 ms exact @ 1920 Bd
-SCFDE_UW_SYMS: int = 8              # 4.17 ms Chu CAZAC guard/pilot
-SCFDE_DATA_SYMS: int = 88           # 91.7% symbol efficiency
+SCFDE_UW_GUARD_SYMS: int = 4        # 2.08 ms multipath guard prefix before clean Chu pilot
+SCFDE_UW_PILOT_SYMS: int = 8        # 8-sym Chu CAZAC (100% ISI-free channel est up to 2.08 ms)
+SCFDE_UW_SYMS: int = 12             # 4 + 8 = 12 syms (6.25 ms total cyclic guard)
+SCFDE_DATA_SYMS: int = 84           # 87.5% symbol efficiency, zero separate pilot blocks
 SCFDE_BURST_BLOCKS: int = 95        # 4.75 s payload inside 5.0 s burst (205 ms hdr/preamble)
 SCFDE_BURST_DURATION_S: float = 5.0
-SCFDE_SUBFRAMES_PER_BURST: int = 5  # 19 blocks (0.95 s, 1,672 syms) per LDPC subframe
+SCFDE_SUBFRAMES_PER_BURST: int = 5  # 19 blocks (0.95 s, 1,596 syms) per LDPC subframe
 
 # Regime B (Narrowband Deep Floor 100 Hz) exact 15.0 s frame geometry
 DEEP_FSK_M: int = 16                # 16-FSK constant envelope (0.0 dB PAPR)
