@@ -10,8 +10,8 @@ import numpy as np
 import torch
 
 from hf_ai_modem.constants import SCFDE_DATA_SYMS
-from hf_ai_modem.l1_sim import add_awgn_snr2500, add_middleton_qrn, apply_hf_channel
-from hf_ai_modem.l2_phy.classical_rx import cauchy_qrn_blanker
+from hf_ai_modem.l1_sim import add_awgn_snr2500, add_cw_qrm, add_middleton_qrn, apply_hf_channel
+from hf_ai_modem.l2_phy.classical_rx import _should_bypass_stage1_denoiser, cauchy_qrn_blanker
 from hf_ai_modem.l2_phy.cnn_denoiser import (
     QRNExciser1DCNN,
     QRNExciser1DCNNTorch,
@@ -23,7 +23,8 @@ from hf_ai_modem.l2_phy.cnn_equalizer import (
     soft_expected_symbols,
 )
 from hf_ai_modem.l2_phy.sc_fde_tx import sc_fde_tx_burst
-from hf_ai_modem.modem import run_scfde_ir_harq_loopback
+from hf_ai_modem.l3_link.interleaver import deinterleave_llrs, interleave_bits
+from hf_ai_modem.modem import run_scfde_5s_burst_interleaved, run_scfde_ir_harq_loopback
 
 
 def test_stage1_1dcnn_budget_int8_parity_and_roundtrip(tmp_path: Path) -> None:
@@ -127,3 +128,63 @@ def test_pinned_phase4_neural_rx_beats_classical_and_is_realtime() -> None:
         msg, mcs_id=2, channel_fn=_ch, max_rvs=2, denoiser=dn, equalizer=eq, turbo_iters=2
     )
     assert res.ok and res.payload == msg
+
+
+def test_gap1_high_snr_bypass_and_mcs6_single_rv_at_20db() -> None:
+    """Gap #1: High-SNR Gaussian bypass preserves 1.0x RV 64-QAM/APSK @ +20 dB with Stage 1 wired."""
+    root = Path(__file__).resolve().parents[1]
+    d_path = root / "models" / "hf_cnn_denoiser.hfcnn"
+    dn = QRNExciser1DCNN.load(d_path) if d_path.exists() else None
+
+    rng = np.random.default_rng(2020)
+    bits = rng.integers(0, 2, size=19 * SCFDE_DATA_SYMS * 6, dtype=np.uint8)
+    tx_iq, _ = sc_fde_tx_burst(bits, "64-apsk", clip_papr_db=5.5)
+
+    # Clean +20 dB AWGN -> MUST bypass Stage 1
+    clean_20, nv20 = add_awgn_snr2500(tx_iq, 20.0, rng=rng)
+    assert _should_bypass_stage1_denoiser(clean_20, known_noise_var=nv20)
+    # Impulsive QRN or strong CW QRM at +16 dB -> MUST NOT bypass Stage 1!
+    qrn_16, nv16 = add_awgn_snr2500(tx_iq, 16.0, rng=rng)
+    qrn_16 = add_middleton_qrn(qrn_16, impulse_prob=0.01, impulse_ratio_db=28.0, burst_len=4, rng=rng)
+    assert not _should_bypass_stage1_denoiser(qrn_16, known_noise_var=nv16)
+    cw_16, nv16b = add_awgn_snr2500(tx_iq, 16.0, rng=rng)
+    cw_16 = add_cw_qrm(cw_16, offset_hz=-350.0, sir_db=-6.0, rng=rng)
+    assert not _should_bypass_stage1_denoiser(cw_16, known_noise_var=nv16b)
+
+    # MCS 6 @ +20 dB with denoiser wired must close cleanly on RV0 (1.00x = ~7.14 kbps raw!)
+    payload = rng.bytes(950)
+    res = run_scfde_ir_harq_loopback(
+        payload,
+        mcs_id=6,
+        channel_fn=lambda iq, rv: add_awgn_snr2500(iq, 20.0, rng=np.random.default_rng(6000 + rv)),
+        max_rvs=2,
+        clip_papr_db=5.5,
+        denoiser=dn,
+    )
+    assert res.ok and res.rv_used == 1 and res.payload == payload
+
+
+def test_gap3_interleaver_and_5s_burst_watterson_poor() -> None:
+    """Gap #3: Bit interleaver bijection + 5-subframe 5.0 s burst time diversity on Watterson Poor."""
+    rng = np.random.default_rng(3333)
+    for n in (17, 312, 3192, 6384):
+        x = rng.integers(0, 2, size=n, dtype=np.uint8)
+        assert np.array_equal(deinterleave_llrs(interleave_bits(x)), x)
+
+    payloads = [f"Subframe #{s} Watterson Poor 2ms/1Hz 5s interleaved burst!".encode("ascii") for s in range(5)]
+
+    def _chan_poor(tx_iq: np.ndarray, rv: int):
+        g = np.random.default_rng(8800 + rv * 19)
+        faded = apply_hf_channel(tx_iq, profile="poor", ssb_filter=True, cfo_hz=14.0, rng=g)
+        return add_awgn_snr2500(faded, snr_2500_db=7.5, rng=g)
+
+    res = run_scfde_5s_burst_interleaved(
+        payloads,
+        mcs_id=2,
+        channel_fn=_chan_poor,
+        max_rvs=2,
+        interleave_across_subframes=True,
+    )
+    assert res.all_ok
+    assert res.ack_bitmap == 0b11111
+    assert res.payloads == payloads

@@ -31,6 +31,7 @@ from hf_ai_modem.l2_phy.deep_floor import (
 )
 from hf_ai_modem.l2_phy.sc_fde_tx import sc_fde_tx_burst
 from hf_ai_modem.l3_link.harq import DeepSlotStacker
+from hf_ai_modem.l3_link.interleaver import deinterleave_llrs, interleave_bits
 from hf_ai_modem.l3_link.ldpc import (
     NRBG2LDPC,
     crc16_ccitt,
@@ -145,8 +146,9 @@ def run_scfde_ir_harq_loopback(
     denoiser=None,
     equalizer=None,
     turbo_iters: int = 0,
+    enable_bit_interleaving: bool = True,
 ) -> FrameDecodeResult:
-    """Transmit & decode one UW-SC-FDE subframe with IR-HARQ + optional Phase 4 Neural/Turbo RX."""
+    """Transmit & decode one UW-SC-FDE subframe with IR-HARQ + bit interleaving + Phase 4 Neural/Turbo RX."""
     from hf_ai_modem.constants import SCFDE_DATA_SYMS
     from hf_ai_modem.l2_phy.cnn_equalizer import soft_expected_symbols, soft_ic_mmse_turbo_block
     from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol, demap_symbols_to_llrs
@@ -163,12 +165,13 @@ def run_scfde_ir_harq_loopback(
 
     for rv in range(max_rvs):
         coded = ldpc.encode(info_bits, rv=rv)
-        tx_iq, meta = sc_fde_tx_burst(coded, m.modulation, clip_papr_db=clip_papr_db)
+        coded_tx = interleave_bits(coded) if enable_bit_interleaving else coded
+        tx_iq, meta = sc_fde_tx_burst(coded_tx, m.modulation, clip_papr_db=clip_papr_db)
         last_papr = meta["papr_db"]
         last_oob = meta["oob_imd_dbc"]
 
         rx_iq, nvar = channel_fn(tx_iq, rv)
-        rx_llrs, diag = rx_demod_scfde_burst(
+        rx_llrs_tx, diag = rx_demod_scfde_burst(
             rx_iq,
             m.modulation,
             n_blocks=meta["n_blocks"],
@@ -180,6 +183,7 @@ def run_scfde_ir_harq_loopback(
             equalizer=equalizer,
         )
         last_diag = diag
+        rx_llrs = deinterleave_llrs(rx_llrs_tx) if enable_bit_interleaving else rx_llrs_tx
 
         prev_mother = mother_llr_buf.copy()
         cur_mother_rv = ldpc.map_rx_llrs_to_mother(rx_llrs, rv=rv)
@@ -200,8 +204,7 @@ def run_scfde_ir_harq_loopback(
                 diag=last_diag,
             )
 
-        # Phase 4 Turbo Equalization loop (BICM-ID): feed LDPC extrinsic LLRs back into
-        # Soft-ISI Cancellation MMSE + Stage 2 2D-CNN on CRC failure!
+        # Phase 4 Turbo Equalization loop (BICM-ID)
         if turbo_iters > 0 and (not is_spread) and diag.rx_blocks is not None:
             m_bits = bits_per_constellation_symbol(m.modulation)
             n_blocks = meta["n_blocks"]
@@ -209,7 +212,8 @@ def run_scfde_ir_harq_loopback(
             rv_idx = ldpc.rv_indices(rv)
 
             for _t in range(turbo_iters):
-                ext_tx = np.clip(ext_mother[rv_idx] * np.float32(0.5), -6.0, 6.0)
+                ext_ldpc = np.clip(ext_mother[rv_idx] * np.float32(0.5), -6.0, 6.0)
+                ext_tx = interleave_bits(ext_ldpc) if enable_bit_interleaving else ext_ldpc
                 s_mean, s_var = soft_expected_symbols(ext_tx, m.modulation, n_syms)
                 s_mean_2d = s_mean.reshape(n_blocks, SCFDE_DATA_SYMS)
                 s_var_2d = s_var.reshape(n_blocks, SCFDE_DATA_SYMS)
@@ -228,26 +232,26 @@ def run_scfde_ir_harq_loopback(
                     nv_sic_arr[b] = eff_nv
 
                 eq_sic_flat = np.concatenate(eq_sic_list).astype(np.complex64)
-                sic_llrs = demap_symbols_to_llrs(
+                sic_llrs_tx = demap_symbols_to_llrs(
                     eq_sic_flat,
                     m.modulation,
                     np.repeat(nv_sic_arr, SCFDE_DATA_SYMS),
                     num_bits=meta["n_coded_bits"],
                 )
                 if equalizer is not None and m_bits <= 4:
-                    sic_llrs = equalizer.refine_llrs(
+                    sic_llrs_tx = equalizer.refine_llrs(
                         eq_sic_flat,
                         diag.rx_data_syms,
                         diag.h_time_grid,
                         nv_sic_arr,
-                        sic_llrs,
+                        sic_llrs_tx,
                         n_blocks=n_blocks,
                         m_bits=m_bits,
                         n_coded_bits=meta["n_coded_bits"],
                         prior_llrs=ext_tx,
                     )
 
-                # Damped turbo LLR update prevents divergence on deep-fade subframes
+                sic_llrs = deinterleave_llrs(sic_llrs_tx) if enable_bit_interleaving else sic_llrs_tx
                 blended_llrs = (np.float32(0.70) * sic_llrs + np.float32(0.30) * rx_llrs).astype(np.float32)
                 mother_llr_buf = prev_mother + ldpc.map_rx_llrs_to_mother(blended_llrs, rv=rv)
                 dec_info, ok_bp, ext_mother = ldpc.decode_mother(
@@ -273,6 +277,121 @@ def run_scfde_ir_harq_loopback(
         papr_db=last_papr,
         oob_imd_dbc=last_oob,
         diag=last_diag,
+    )
+
+
+@dataclass
+class BurstDecodeResult:
+    subframes_ok: list[bool]
+    payloads: list[bytes]
+    rvs_sent: int
+    ack_bitmap: int
+    papr_db: float
+    oob_imd_dbc: float
+
+    @property
+    def all_ok(self) -> bool:
+        return all(self.subframes_ok)
+
+    @property
+    def ok_count(self) -> int:
+        return sum(1 for x in self.subframes_ok if x)
+
+
+def run_scfde_5s_burst_interleaved(
+    payloads: list[bytes],
+    mcs_id: int,
+    channel_fn,
+    *,
+    blocks_per_subframe: int = 19,
+    max_rvs: int = 2,
+    interleave_across_subframes: bool = True,
+    clip_papr_db: float | None = None,
+    denoiser=None,
+    equalizer=None,
+) -> BurstDecodeResult:
+    """Transmit a full multi-subframe 5.0 s burst (e.g. 5 x 19 = 95 blocks) with time diversity.
+
+    When `interleave_across_subframes=True`, the S subframes' 50 ms blocks are round-robin
+    interleaved across the entire 4.75 s burst (`block k` holds subframe `k % S`) AND each
+    subframe is intra-bit-interleaved, spreading every LDPC codeblock across ~11 independent
+    Watterson Doppler coherence intervals while preserving per-subframe CRC-32 selective HARQ!
+    """
+    n_sf = len(payloads)
+    m = MCS_TABLE[mcs_id]
+    ldpc = make_ldpc_for_mcs(mcs_id, blocks_per_codeword=blocks_per_subframe)
+    bits_per_block = ldpc.n_tx // blocks_per_subframe
+    if ldpc.n_tx % blocks_per_subframe != 0:
+        raise ValueError("n_tx must divide evenly across blocks_per_subframe for burst interleaving")
+
+    info_list = [_pack_with_crc32(p, ldpc.k_bits) for p in payloads]
+    mother_bufs = [np.zeros(ldpc.n_mother, dtype=np.float32) for _ in range(n_sf)]
+    acked = [False] * n_sf
+    recovered = [b""] * n_sf
+    rv_per_sf = [0] * n_sf
+    last_papr = 0.0
+    last_oob = -99.0
+    rvs_sent = 0
+
+    for tx_round in range(max_rvs):
+        pending = [s for s in range(n_sf) if not acked[s]]
+        if not pending:
+            break
+        rvs_sent += 1
+
+        # Encode + intra-bit-interleave all pending subframes
+        sf_bit_blocks = []
+        for s in pending:
+            c = interleave_bits(ldpc.encode(info_list[s], rv=rv_per_sf[s]))
+            sf_bit_blocks.append(c.reshape(blocks_per_subframe, bits_per_block))
+
+        stacked = np.stack(sf_bit_blocks, axis=0)  # (P, B, bpb)
+        if interleave_across_subframes and len(pending) > 1:
+            # Round-robin across entire burst -> (B, P, bpb)
+            burst_bits = np.ascontiguousarray(stacked.transpose(1, 0, 2)).reshape(-1)
+        else:
+            burst_bits = np.ascontiguousarray(stacked).reshape(-1)
+
+        tx_iq, meta = sc_fde_tx_burst(burst_bits, m.modulation, clip_papr_db=clip_papr_db)
+        last_papr = meta["papr_db"]
+        last_oob = meta["oob_imd_dbc"]
+
+        rx_iq, nvar = channel_fn(tx_iq, tx_round)
+        rx_llrs_burst, _ = rx_demod_scfde_burst(
+            rx_iq,
+            m.modulation,
+            n_blocks=meta["n_blocks"],
+            n_coded_bits=len(burst_bits),
+            known_noise_var=nvar,
+            denoiser=denoiser,
+            equalizer=equalizer,
+        )
+
+        # Deinterleave blocks back to per-subframe LDPC streams
+        p_cnt = len(pending)
+        if interleave_across_subframes and p_cnt > 1:
+            grid = rx_llrs_burst.reshape(blocks_per_subframe, p_cnt, bits_per_block).transpose(1, 0, 2)
+        else:
+            grid = rx_llrs_burst.reshape(p_cnt, blocks_per_subframe, bits_per_block)
+
+        for idx_p, s in enumerate(pending):
+            sf_llrs = deinterleave_llrs(np.ascontiguousarray(grid[idx_p]).reshape(-1))
+            mother_bufs[s] += ldpc.map_rx_llrs_to_mother(sf_llrs, rv=rv_per_sf[s])
+            rv_per_sf[s] += 1
+            dec_info, _ = ldpc.decode_mother(mother_bufs[s], max_iter=40, damping=0.75)
+            dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
+            if ok_crc:
+                acked[s] = True
+                recovered[s] = dec_pay
+
+    bitmap = sum((1 << i) for i, ok in enumerate(acked) if ok)
+    return BurstDecodeResult(
+        subframes_ok=acked,
+        payloads=recovered,
+        rvs_sent=rvs_sent,
+        ack_bitmap=bitmap,
+        papr_db=last_papr,
+        oob_imd_dbc=last_oob,
     )
 
 

@@ -197,6 +197,25 @@ def _sync_preamble_sc(
 
     derot_fine = seg * np.exp(-1j * 2.0 * np.pi * fine_best_cfo * t_seg)
     corr_full = np.abs(np.correlate(derot_fine, ref, mode="valid"))
+
+    # First-Arriving-Path (FAP) lock for HF multipath (e.g. Watterson Poor 2.0 ms = 19.2 samples):
+    # If the global peak locked onto a delayed Path 1, step back to the earliest strong peak
+    # (> 38% of global max within 2.6 ms = 25 samples) so ALL multipath echoes stay strictly causal
+    # and the CP-Chu Unique Word guard absorbs 100% of preceding-block ISI!
+    pk_val = float(corr_full[fine_best_off])
+    fap_thresh = 0.38 * pk_val
+    scan_lo = max(1, fine_best_off - int(round(0.0026 * fs_hz)))
+    fap_off = fine_best_off
+    for idx in range(scan_lo, fine_best_off - 2):
+        if (
+            corr_full[idx] >= fap_thresh
+            and corr_full[idx] >= corr_full[idx - 1]
+            and corr_full[idx] >= corr_full[idx + 1]
+        ):
+            fap_off = idx
+            break
+    fine_best_off = fap_off
+
     frac = 0.0
     if 0 < fine_best_off < len(corr_full) - 1:
         y0, y1, y2 = corr_full[fine_best_off - 1], corr_full[fine_best_off], corr_full[fine_best_off + 1]
@@ -292,6 +311,65 @@ def _estimate_sfo_and_residual_cfo(
     return float(np.clip(sfo_ppm, -200.0, 200.0)), float(res_cfo_hz)
 
 
+def _should_bypass_stage1_denoiser(
+    rx_iq: np.ndarray,
+    *,
+    fs_hz: int = BASEBAND_FS_HZ,
+    known_noise_var: float | None = None,
+    snr_thresh_db: float = 13.5,
+) -> bool:
+    """Bypass Stage 1 1D-CNN on clean high-SNR Gaussian channels (avoids ~16 dB neural floor on 64-QAM/APSK).
+
+    Checks THREE blind criteria:
+      1. High SNR (> 13.5 dB in 2500 Hz) via known noise_var or quiet lead-vs-active energy.
+      2. Non-impulsive Gaussian envelope (complex kurtosis < 2.25 on active burst).
+      3. No dominant narrowband CW/FT8 QRM spike (in-band FFT peak/median < 13.5 dB).
+    """
+    pwr = (np.abs(rx_iq) ** 2).astype(np.float64)
+    if len(pwr) < 512:
+        return False
+    p_max = float(np.max(pwr))
+    if p_max <= 1e-12:
+        return False
+
+    # Active burst slice (exclude quiet lead/tail)
+    active_mask = pwr > (0.05 * p_max)
+    active_p = float(np.mean(pwr[active_mask])) if np.any(active_mask) else float(np.mean(pwr))
+
+    # 1) SNR estimate (known or blind from quiet lead vs active burst)
+    if known_noise_var is not None and known_noise_var > 0.0:
+        inband_np = known_noise_var * (2500.0 / fs_hz)
+        est_snr_db = 10.0 * np.log10(max(active_p - known_noise_var, 1e-12) / max(inband_np, 1e-12))
+    else:
+        lead_n = min(120, len(rx_iq) // 12)
+        lead_p = float(np.mean(pwr[:lead_n]))
+        inband_np = lead_p * (2500.0 / fs_hz)
+        est_snr_db = 10.0 * np.log10(max(active_p - lead_p, 1e-12) / max(inband_np, 1e-12))
+
+    if est_snr_db < snr_thresh_db:
+        return False
+
+    # 2) Impulsive QRN check (complex kurtosis on active region)
+    act_iq = rx_iq[active_mask] if int(np.sum(active_mask)) >= 256 else rx_iq
+    m2 = float(np.mean(np.abs(act_iq) ** 2)) + 1e-12
+    kurt = float(np.mean(np.abs(act_iq) ** 4)) / (m2 * m2)
+    if kurt > 2.25:
+        return False
+
+    # 3) Narrowband in-band CW/FT8 QRM check
+    n_spec = min(len(act_iq), 4096)
+    win = np.hanning(n_spec)
+    spec = np.abs(np.fft.fft(act_iq[:n_spec] * win)) ** 2
+    freqs = np.abs(np.fft.fftfreq(n_spec, d=1.0 / fs_hz))
+    inb = spec[freqs <= 1150.0]
+    if len(inb) > 16:
+        pk_med_db = 10.0 * np.log10(float(np.max(inb)) / max(float(np.median(inb)), 1e-15))
+        if pk_med_db > 13.5:
+            return False
+
+    return True
+
+
 def rx_demod_scfde_burst(
     rx_iq: np.ndarray,
     modulation: str,
@@ -305,10 +383,15 @@ def rx_demod_scfde_burst(
     known_noise_var: float | None = None,
     denoiser=None,
     equalizer=None,
+    auto_bypass_high_snr: bool = True,
 ) -> tuple[np.ndarray, RXDiagnostics]:
     """Full UW-SC-FDE receiver with pluggable Phase 4 Stage 1 (1D-CNN) & Stage 2 (2D-CNN)."""
-    # 1. Stage 0a / Stage 1: Neural 1D-CNN QRN/QRM exciser OR classical Cauchy blanker
-    if denoiser is not None:
+    # 1. Stage 0a / Stage 1: Neural 1D-CNN QRN/QRM exciser (auto-bypassed on clean >13.5 dB Gaussian!)
+    use_nn_s1 = denoiser is not None and not (
+        auto_bypass_high_snr
+        and _should_bypass_stage1_denoiser(rx_iq, fs_hz=fs_hz, known_noise_var=known_noise_var)
+    )
+    if use_nn_s1:
         iq = denoiser.denoise(rx_iq)
     elif enable_cauchy_blanker:
         iq = cauchy_qrn_blanker(rx_iq)
@@ -467,9 +550,10 @@ def rx_demod_scfde_burst(
             h_mid = np.where(np.abs(h_mid) >= tap_thresh, h_mid, 0.0).astype(np.complex64)
         h_time_arr[b] = h_mid
 
+        # With First-Arriving-Path sync, multipath taps are causal (0..+5 = 0..2.6 ms) with -2..-1 margin
         h_pad = np.zeros(SCFDE_BLOCK_SYMS, dtype=np.complex64)
-        h_pad[:5] = h_mid[:5]
-        h_pad[-3:] = h_mid[5:8]
+        h_pad[:6] = h_mid[:6]
+        h_pad[-2:] = h_mid[6:8]
         h_freq = np.fft.fft(h_pad)
         h_freq_arr[b] = h_freq
 

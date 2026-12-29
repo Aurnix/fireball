@@ -338,6 +338,7 @@ def main() -> None:
     parser.add_argument("--vocab-size", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=1.2e-3)
     parser.add_argument("--resume", action="store_true", help="Resume from data/hf_rwkv_ckpt.pt")
+    parser.add_argument("--full-corpus", action="store_true", help="Use full 96 MB enwik8 + all stdlib .py + 12 MB HF")
     parser.add_argument("--export-only", action="store_true", help="Skip training, export & bench ckpt")
     parser.add_argument("--skip-download", action="store_true")
     args = parser.parse_args()
@@ -352,8 +353,9 @@ def main() -> None:
     # Fast-path if tokenizer, zstd dict, and tokenized corpus are already cached on disk
     tok_path = models_dir / "tokenizer_bpe4k.json"
     dict_path = models_dir / "zstd_hf_dict.bin"
-    cache_path = data_dir / f"tokens_v{args.vocab_size}.npy"
-    val_cache_path = data_dir / f"val_tokens_v{args.vocab_size}.npy"
+    tag_c = "full_" if args.full_corpus else ""
+    cache_path = data_dir / f"tokens_{tag_c}v{args.vocab_size}.npy"
+    val_cache_path = data_dir / f"val_tokens_{tag_c}v{args.vocab_size}.npy"
 
     if tok_path.exists() and dict_path.exists() and cache_path.exists() and val_cache_path.exists():
         tok = ByteBPETokenizer.load(tok_path)
@@ -368,14 +370,15 @@ def main() -> None:
         )
     else:
         # 1. Build multi-domain corpus
-        py_bytes = harvest_python_code(max_bytes=16_000_000)
-        hf_bytes = generate_hf_radio_corpus(target_bytes=8_000_000)
+        py_bytes = harvest_python_code(max_bytes=28_000_000 if args.full_corpus else 16_000_000)
+        hf_bytes = generate_hf_radio_corpus(target_bytes=12_000_000 if args.full_corpus else 8_000_000)
         if args.skip_download:
             enwik_bytes = b""
         else:
             enwik_path = download_enwik8(data_dir)
             enwik_all = enwik_path.read_bytes()
-            enwik_bytes = clean_enwik_prose(enwik_all[:60_000_000])
+            enwik_slice = enwik_all[:96_000_000] if args.full_corpus else enwik_all[:60_000_000]
+            enwik_bytes = clean_enwik_prose(enwik_slice)
 
         # 2. Train or load 4,096-vocab byte-BPE tokenizer
         if tok_path.exists():
@@ -464,8 +467,9 @@ def main() -> None:
         return (mean_nats_per_tok / math.log(2.0)) / val_bytes_per_tok
 
     t_start = time.time()
-    warmup = min(100, args.steps // 10)
-    qat_start = 0 if args.resume else int(args.steps * 0.85)
+    warmup = min(200, args.steps // 10)
+    # Train full FP32 through first 80% even on long --resume runs, then QAT-polish the final 20%!
+    qat_start = int(args.steps * 0.80) if args.steps >= 3000 else (0 if args.resume else int(args.steps * 0.85))
     best_bpb = 99.0
     best_state = None
     ckpt_path = data_dir / "hf_rwkv_ckpt.pt"
