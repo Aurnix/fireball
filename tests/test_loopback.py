@@ -329,3 +329,29 @@ def test_scfde_blind_rx_noise_estimation_across_regimes() -> None:
     assert res_hi.ok and res_hi.rv_used == 1 and res_hi.payload == msg_hi
     assert res_hi.diag is not None
     assert 1e-3 <= res_hi.diag.est_eff_noise_var < 0.05
+
+
+def test_5s_multiframe_64qam_does_not_self_notch_uw_comb() -> None:
+    """Regression guard: _notch_cw_for_sync must not notch the periodic 5-second UW comb on 64-QAM."""
+    from hf_ai_modem.constants import MCS_TABLE
+    from hf_ai_modem.l2_phy.classical_rx import rx_demod_scfde_burst
+    from hf_ai_modem.l2_phy.sc_fde_tx import sc_fde_tx_burst
+    from hf_ai_modem.modem import make_ldpc_for_mcs, scfde_profile_for_mcs
+
+    mcs = 10
+    m = MCS_TABLE[mcs]
+    prof = scfde_profile_for_mcs(mcs)
+    ldpc = make_ldpc_for_mcs(mcs, profile=prof)
+    bits = np.random.default_rng(777).integers(0, 2, size=5 * ldpc.n_tx, dtype=np.uint8)
+    tx_iq, meta = sc_fde_tx_burst(bits, m.modulation, profile=prof, clip_papr_db=5.6)
+    llrs, diag = rx_demod_scfde_burst(
+        tx_iq,
+        m.modulation,
+        n_blocks=meta["n_blocks"],
+        n_coded_bits=len(bits),
+        profile=prof,
+        known_noise_var=None,
+    )
+    raw_ber = float(np.mean((llrs < 0).astype(np.uint8) != bits))
+    assert raw_ber < 1e-3, f"5-subframe 64-QAM UW-comb self-notching regressed: raw_BER={raw_ber:.4f}"
+    assert 0.95 <= float(np.abs(diag.h_time_grid[0][0])) <= 1.05

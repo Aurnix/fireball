@@ -62,7 +62,7 @@ pip install -e ".[audio,codec,dev]"
 # Download SHA-256-verified INT8 weights (~7.3 MB) from GitHub Release v0.2.0
 python scripts/download_models.py
 
-# Run full 68-test determinism, PHY, LDPC/OSD, Neural RX, L4 & live ARQ daemon suite
+# Run full 69-test determinism, PHY, LDPC/OSD, Neural RX, L4 & live ARQ daemon suite
 python -m pytest -v
 
 # List soundcards & run a two-station 48 kHz live-audio ARQ loopback session
@@ -89,7 +89,7 @@ python benchmarks/bench_live_session.py
 - `scripts/` — Training, NAS corpus builder, task-vector extraction, and model download scripts
 - `benchmarks/` — Reproducible compression, task-vector, PHY, SNR sweep, and live whole-session benchmarks
 - [`HILLCLIMB.md`](HILLCLIMB.md) — L4 hillclimb session report (2026-12-30): Modal harness, screen→full calibration, agent rounds, INT8 gate failure analysis
-- `tests/` — 68 unit & end-to-end loopback / live-daemon tests
+- `tests/` — 69 unit & end-to-end loopback / live-daemon tests
 
 ## Status & Next Milestones
 

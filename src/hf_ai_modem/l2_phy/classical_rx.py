@@ -115,7 +115,13 @@ def _notch_cw_for_sync(
     med = float(np.median(mag[inband]))
     if med <= 1e-12:
         return iq.astype(np.complex64, copy=False)
-    lim = med * 4.5
+    # Periodic Unique Words form a coherent comb whose FFT ratio grows as sqrt(T),
+    # just like a CW carrier's ratio against white data. Scaling the threshold by
+    # sqrt(T) for multi-subframe (>1.1 s) bursts keeps constant CW-SIR sensitivity
+    # while preventing the notch from clipping our own UW comb on 5-second bursts!
+    dur_s = float(n) / float(fs_hz)
+    mult = 4.5 if dur_s <= 1.1 else max(4.5, 5.5 * float(np.sqrt(dur_s / 1.1)))
+    lim = med * mult
     over = inband & (mag > lim)
     if np.any(over):
         X[over] *= (lim * lim) / (mag[over] * mag[over])
@@ -409,11 +415,28 @@ def _estimate_sfo_and_residual_cfo(
     sig_sfo = (rms_err < 0.85) and (abs(float(slope)) > 3.5 * se_slope) and (end_to_end_drift > 0.25)
     sfo_ppm = (-float(slope) * 1e6) if sig_sfo else 0.0
 
-    # Residual CFO from unwrapped phase progression (only if phase slope is coherent)
-    phases = np.unwrap(np.angle(np.array(uw_peaks)))
-    dphi_dsamp, ph0 = np.polyfit(t_arr, phases, 1)
-    ph_err = float(np.sqrt(np.mean((phases - (dphi_dsamp * t_arr + ph0)) ** 2)))
-    res_cfo_hz = (float(dphi_dsamp) * fs_hz / (2.0 * np.pi)) if ph_err < 0.6 else 0.0
+    # Residual CFO from lag-1 differential autocorrelation + coherent DFT refinement.
+    # Avoids np.unwrap() entirely so isolated low-SNR UW phase glitches can NEVER inject
+    # a 2*pi cycle-slip CFO bias across a 5-second burst!
+    uw_arr = np.asarray(uw_peaks, dtype=np.complex128)
+    dt_blk_s = float(block_samp) / float(fs_hz)
+    lag1 = uw_arr[1:] * np.conj(uw_arr[:-1])
+    mean_lag1 = np.mean(lag1)
+    mean_pwr = float(np.mean(np.abs(uw_arr[:-1]) * np.abs(uw_arr[1:])))
+    coherence = float(np.abs(mean_lag1)) / max(mean_pwr, 1e-12)
+    if coherence > 0.65 and dt_blk_s > 0.0:
+        coarse_res = float(np.angle(mean_lag1) / (2.0 * np.pi * dt_blk_s))
+        # Fine coherent periodogram polish (+/- 0.5 Hz around lag-1 estimate)
+        t_sec = t_arr / float(fs_hz)
+        f_grid = coarse_res + np.linspace(-0.5, 0.5, 101, dtype=np.float64)
+        basis = np.exp(-1j * 2.0 * np.pi * f_grid[:, None] * t_sec[None, :])
+        scores = np.abs(basis @ uw_arr)
+        best_i = int(np.argmax(scores))
+        # Only adopt refined estimate if coherent sum beats DC/noise cleanly
+        norm_coh = float(scores[best_i]) / max(float(np.sum(np.abs(uw_arr))), 1e-12)
+        res_cfo_hz = float(f_grid[best_i]) if norm_coh > 0.55 else 0.0
+    else:
+        res_cfo_hz = 0.0
     if abs(res_cfo_hz) > 6.0:
         res_cfo_hz = 0.0
     return float(np.clip(sfo_ppm, -200.0, 200.0)), float(res_cfo_hz)
