@@ -189,8 +189,14 @@ def test_deterministic_online_fast_weights_roundtrip_and_gain() -> None:
     weights = HFRWKVWeightsInt8.load(w_path)
     tok = ByteBPETokenizer.load(t_path)
 
-    c_static = EmbeddedL4Codec(weights, tok, use_copy_cache=True, use_fast_weights=False)
-    c_fast = EmbeddedL4Codec(weights, tok, use_copy_cache=True, use_fast_weights=True)
+    # Disable the independent LZP match model on both sides: this assertion measures
+    # the online fast-weight gain alone (the match model has its own test below).
+    c_static = EmbeddedL4Codec(
+        weights, tok, use_copy_cache=True, use_fast_weights=False, use_match_model=False
+    )
+    c_fast = EmbeddedL4Codec(
+        weights, tok, use_copy_cache=True, use_fast_weights=True, use_match_model=False
+    )
 
     json_stream = b"\n".join(
         f'{{"ts":{1735420800+i*30},"call":"K6PGV","grid":"CM96","snr_db":{-2.5+0.4*i:.1f},"mcs":2,"vbat":{12.4-0.02*i:.2f},"crc_ok":true}}'.encode()
@@ -215,6 +221,32 @@ def test_deterministic_online_fast_weights_roundtrip_and_gain() -> None:
     ):
         wire = tx.encode_turn(turn)
         assert rx.decode_turn(wire) == turn
+
+
+def test_lzp_match_model_independent_of_fast_weights() -> None:
+    """The pure-integer LZP match model is independent of fast weights and bit-exact."""
+    root = Path(__file__).resolve().parents[1]
+    w_path = root / "models" / "hf_rwkv_l4_lite.hfrwkv"
+    t_path = root / "models" / "tokenizer_bpe4k.json"
+    if not (w_path.exists() and t_path.exists()):
+        return
+
+    weights = HFRWKVWeightsInt8.load(w_path)
+    tok = ByteBPETokenizer.load(t_path)
+    json_stream = b"\n".join(
+        f'{{"ts":{1735420800+i*30},"call":"K6PGV","grid":"CM96","snr_db":{-2.5+0.4*i:.1f},"mcs":2,"vbat":{12.4-0.02*i:.2f},"crc_ok":true}}'.encode()
+        for i in range(14)
+    )
+    c_plain = EmbeddedL4Codec(
+        weights, tok, use_copy_cache=True, use_fast_weights=False, use_match_model=False
+    )
+    c_match = EmbeddedL4Codec(
+        weights, tok, use_copy_cache=True, use_fast_weights=False, use_match_model=True
+    )
+    pkt_plain = c_plain.encode_compact(json_stream)
+    pkt_match = c_match.encode_compact(json_stream)
+    assert c_match.decode_compact(pkt_match) == json_stream
+    assert len(pkt_match) < len(pkt_plain)
 
 
 def test_pure_integer_task_vectors_merge_and_arithmetic(tmp_path: Path) -> None:

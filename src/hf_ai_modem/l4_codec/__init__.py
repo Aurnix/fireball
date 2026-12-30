@@ -3,6 +3,7 @@
 from .copy_cache import IntegerCopyCache
 from .fast_weights import IntegerFastWeights
 from .framing import DecodedFrame, FrameHeader, decode_frame, encode_frame
+from .match_model import IntegerLZPMatchModel
 from .range_coder import (
     CDF_BITS,
     CDF_TOTAL,
@@ -34,6 +35,7 @@ __all__ = [
     "IntegerArithmeticEncoder",
     "IntegerCopyCache",
     "IntegerFastWeights",
+    "IntegerLZPMatchModel",
     "LowRankDeltaInt8",
     "QSOContextSession",
     "TaskVectorInt8",

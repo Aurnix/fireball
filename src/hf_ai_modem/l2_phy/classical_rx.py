@@ -56,6 +56,7 @@ class RXDiagnostics:
     h_time_grid: np.ndarray | None = None      # (n_blocks, 8) complex64
     noise_psd_96: np.ndarray | None = None     # (96,) float64
     eff_nv_blocks: np.ndarray | None = None    # (n_blocks,) float32
+    uw_channel_wiener: dict | None = None      # LMMSE UW-smoother stats (see lmmse_smooth_uw_channels)
 
 
 def cauchy_qrn_blanker(
@@ -250,6 +251,77 @@ def _estimate_uw_channel_ntap(
     Hn = np.fft.fft(clean_pilot) / chu_fft
     hn = np.fft.ifft(Hn)
     return hn.astype(np.complex64)
+
+
+def lmmse_smooth_uw_channels(
+    h_list: np.ndarray,
+    *,
+    return_stats: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict | None]:
+    """Empirical-Bayes LMMSE (Wiener) temporal smoothing of the per-UW channel estimates.
+
+    Every block's CP-Chu Unique Word yields one noisy channel snapshot ``h_list[b]``
+    (an LS estimate over only ``uw_pilot_syms`` symbols: 4 at 500 Hz, 5 at 1.2 kHz,
+    8 at 2.4 kHz).  Rather than a fixed 3/5-tap FIR, estimate the three second-order
+    statistics directly from the snapshots and apply the exact LMMSE filter:
+
+      * ``sigma2``  pilot-noise variance per tap, from the 2nd temporal difference
+        (``E|h[t+1] - 2h[t] + h[t-1]|^2 = 6 sigma2`` for white pilot noise; smooth
+        fading adds a negligible curvature term),
+      * ``R0 = E|h|^2 - sigma2``  channel tap variance,
+      * ``rho``  lag-1 temporal correlation of the fading channel (AR(1) prior),
+        ``rho = Re E[h*[t] h[t+1]] / R0``.
+
+    With ``R_ij = rho^|i-j|`` the Wiener smoother is
+    ``h_s = R (R + lambda I)^-1 h = h - lambda (R + lambda I)^-1 h``, ``lambda = sigma2/R0``.
+
+    Behaviour: ``rho`` sets the effective temporal window (``rho -> 1``: coherent
+    average over the whole subframe; ``rho -> 0``: no smoothing) and
+    ``lambda = sigma2/R0`` sets the MMSE shrinkage (``lambda -> 0``: unbiased
+    average, ``lambda`` large: shrinkage toward zero in proportion to the pilot
+    noise).  On a static / slow-fading channel with noisy pilots (e.g. the 4-symbol
+    500 Hz UW at -12 dB) the filter collapses to a coherent average over all
+    ``n_blocks + 1`` snapshots, cutting channel-estimation noise power by
+    ~``n_blocks``; on a fast-fading channel ``rho`` drops and the window shortens.
+    Parameter-free, estimated per burst from the snapshots themselves.
+    """
+    T = len(h_list)
+    if T < 5:
+        return (h_list, None) if return_stats else h_list
+    v0 = float(np.mean(np.abs(h_list) ** 2))
+    if not np.isfinite(v0) or v0 <= 1e-12:
+        return (h_list, None) if return_stats else h_list
+
+    d2 = h_list[2:] - 2.0 * h_list[1:-1] + h_list[:-2]
+    sigma2 = float(np.mean(np.abs(d2) ** 2)) / 6.0
+    sigma2 = float(np.clip(sigma2, 1e-5 * v0, 0.9 * v0))
+    r0 = max(v0 - sigma2, 1e-6 * v0)
+    c1 = np.mean(np.conj(h_list[:-1]) * h_list[1:])
+    rho = float(np.clip(np.real(c1) / r0, 0.0, 0.999))
+    lam = sigma2 / r0
+
+    idx = np.arange(T)
+    R = (rho ** np.abs(idx[:, None] - idx[None, :])).astype(np.float64)
+    A = R + lam * np.eye(T, dtype=np.float64)
+    try:
+        u = np.linalg.solve(A, h_list.astype(np.complex128))
+    except np.linalg.LinAlgError:
+        return (h_list, None) if return_stats else h_list
+    out = (h_list.astype(np.complex128) - lam * u).astype(np.complex64)
+    if not return_stats:
+        return out
+    # Effective number of UW snapshots averaged (participation ratio of a Wiener row).
+    w_row = R[0] - lam * np.linalg.solve(A, R[0].astype(np.complex128)).real
+    denom = float(np.sum(np.abs(w_row) ** 2))
+    eff_win = float((np.sum(w_row) ** 2) / denom) if denom > 1e-12 else 1.0
+    return out, {
+        "n_snapshots": T,
+        "pilot_noise_var": sigma2,
+        "channel_var": r0,
+        "rho": rho,
+        "lambda": lam,
+        "eff_avg_snapshots": eff_win,
+    }
 
 
 def _estimate_sfo_and_residual_cfo(
@@ -501,26 +573,11 @@ def rx_demod_scfde_burst(
             uw_obs, chu_fft, guard_syms=uw_guard, pilot_syms=uw_pilot
         )
 
-    # Adaptive UW temporal smoothing based on measured Doppler rate
+    # Empirical-Bayes LMMSE (Wiener) temporal smoothing of the per-UW channel snapshots:
+    # noise-aware, self-tuning to the measured Doppler correlation (no fixed FIR taps).
+    chan_wiener_stats: dict | None = None
     if n_blocks >= 4:
-        diff_ratio = float(
-            np.mean(np.abs(h_list[1:] - h_list[:-1]) ** 2)
-            / max(float(np.mean(np.abs(h_list) ** 2)), 1e-6)
-        )
-        h_smooth = h_list.copy()
-        if diff_ratio < 0.12:
-            h_smooth[1] = 0.25 * h_list[0] + 0.5 * h_list[1] + 0.25 * h_list[2]
-            h_smooth[-2] = 0.25 * h_list[-3] + 0.5 * h_list[-2] + 0.25 * h_list[-1]
-            h_smooth[2:-2] = (
-                0.15 * h_list[:-4]
-                + 0.20 * h_list[1:-3]
-                + 0.30 * h_list[2:-2]
-                + 0.20 * h_list[3:-1]
-                + 0.15 * h_list[4:]
-            )
-        else:
-            h_smooth[1:-1] = 0.2 * h_list[:-2] + 0.6 * h_list[1:-1] + 0.2 * h_list[2:]
-        h_list = h_smooth
+        h_list, chan_wiener_stats = lmmse_smooth_uw_channels(h_list, return_stats=True)
 
     # 7. Estimate per-bin block-length Noise + QRM PSD
     pre_syms = prof.preamble_cp_len + 2 * prof.preamble_half_len + 4
@@ -660,5 +717,6 @@ def rx_demod_scfde_burst(
         h_time_grid=h_time_arr,
         noise_psd_96=noise_psd_blk,
         eff_nv_blocks=eff_nv_blocks,
+        uw_channel_wiener=chan_wiener_stats,
     )
     return llrs, diag

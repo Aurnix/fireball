@@ -58,6 +58,14 @@ class FrameDecodeResult:
     diag: RXDiagnostics | None = None
 
 
+# L3 decode-effort policy for SC-FDE IR-HARQ: the LDPC BP decoder terminates on the first
+# syndrome-valid hard decision, so a deep iteration horizon is ~free for frames that converge
+# (typically 3-15 iterations) and is paid only by marginal frames at the IR-HARQ threshold,
+# which converge slowly (damped flooded min-sum) and were being dropped at a 40-iteration cap.
+# Raising the horizon recovers marginal frames as early as RV0, lowering the average RV.
+SCFDE_BP_MAX_ITER: int = 200
+
+
 def _pack_with_crc32(payload: bytes, k_bits: int) -> np.ndarray:
     """Pack `[uint16 len][payload][zero-pad][uint32 crc32]` into exact `k_bits`."""
     total_bytes = k_bits // 8
@@ -213,7 +221,7 @@ def run_scfde_ir_harq_loopback(
         mother_llr_buf = prev_mother + cur_mother_rv
 
         dec_info, ok_bp, ext_mother = ldpc.decode_mother(
-            mother_llr_buf, max_iter=40, damping=0.75, return_extrinsic=True
+            mother_llr_buf, max_iter=SCFDE_BP_MAX_ITER, damping=0.75, return_extrinsic=True
         )
         dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
         if ok_crc:
@@ -279,7 +287,7 @@ def run_scfde_ir_harq_loopback(
                 blended_llrs = (np.float32(0.70) * sic_llrs + np.float32(0.30) * rx_llrs).astype(np.float32)
                 mother_llr_buf = prev_mother + ldpc.map_rx_llrs_to_mother(blended_llrs, rv=rv)
                 dec_info, ok_bp, ext_mother = ldpc.decode_mother(
-                    mother_llr_buf, max_iter=40, damping=0.75, return_extrinsic=True
+                    mother_llr_buf, max_iter=SCFDE_BP_MAX_ITER, damping=0.75, return_extrinsic=True
                 )
                 dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
                 if ok_crc:
@@ -410,7 +418,7 @@ def run_scfde_5s_burst_interleaved(
             mother_bufs[s] = prev_mothers[s] + ldpc.map_rx_llrs_to_mother(sf_llrs, rv=used_rvs[s])
             rv_per_sf[s] += 1
             dec_info, _, ext_m = ldpc.decode_mother(
-                mother_bufs[s], max_iter=40, damping=0.75, return_extrinsic=True
+                mother_bufs[s], max_iter=SCFDE_BP_MAX_ITER, damping=0.75, return_extrinsic=True
             )
             ext_mothers[s] = ext_m
             dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)
@@ -495,7 +503,7 @@ def run_scfde_5s_burst_interleaved(
                     blended = (np.float32(0.70) * sic_sf + np.float32(0.30) * base_sf_llrs[s]).astype(np.float32)
                     mother_bufs[s] = prev_mothers[s] + ldpc.map_rx_llrs_to_mother(blended, rv=used_rvs[s])
                     dec_info, _, ext_m = ldpc.decode_mother(
-                        mother_bufs[s], max_iter=40, damping=0.75, return_extrinsic=True
+                        mother_bufs[s], max_iter=SCFDE_BP_MAX_ITER, damping=0.75, return_extrinsic=True
                     )
                     ext_mothers[s] = ext_m
                     dec_pay, ok_crc = _unpack_and_check_crc32(dec_info)

@@ -22,6 +22,7 @@ class EmbeddedL4Codec:
         *,
         use_copy_cache: bool = True,
         use_fast_weights: bool = True,
+        use_match_model: bool = True,
         hf_dict: bytes | None = None,
     ) -> None:
         if weights.vocab_size != tokenizer.vocab_size:
@@ -32,6 +33,7 @@ class EmbeddedL4Codec:
         self.tokenizer = tokenizer
         self.use_copy_cache = use_copy_cache
         self.use_fast_weights = use_fast_weights
+        self.use_match_model = use_match_model
         self.hf_dict = hf_dict
 
     def _new_model(self) -> HFRWKVInt8Model:
@@ -39,6 +41,7 @@ class EmbeddedL4Codec:
             self.weights,
             use_copy_cache=self.use_copy_cache,
             use_fast_weights=self.use_fast_weights,
+            use_match_model=self.use_match_model,
         )
 
     def encode_raw_stream(self, data: bytes) -> bytes:
@@ -122,6 +125,7 @@ class QSOContextSession:
         *,
         use_copy_cache: bool = True,
         use_fast_weights: bool = True,
+        use_match_model: bool = True,
         system_preamble: bytes = b"",
     ) -> None:
         self.tokenizer = tokenizer
@@ -129,6 +133,7 @@ class QSOContextSession:
             weights,
             use_copy_cache=use_copy_cache,
             use_fast_weights=use_fast_weights,
+            use_match_model=use_match_model,
         )
         self._preamble = system_preamble
         self.reset()

@@ -27,6 +27,7 @@ import numpy as np
 from hf_ai_modem.constants import CodecID
 from hf_ai_modem.l4_codec.copy_cache import IntegerCopyCache
 from hf_ai_modem.l4_codec.llm_arith import IntegerTokenModel
+from hf_ai_modem.l4_codec.match_model import IntegerLZPMatchModel
 from hf_ai_modem.l4_codec.range_coder import counts_to_cdf
 
 # Fixed-point formats
@@ -289,12 +290,16 @@ def _token_shift_q12(x_q12: np.ndarray, prev_q12: np.ndarray, mu_q15: np.ndarray
     return _clamp_i16(mixed)
 
 
-def logits_q8_to_cdf(logits_q8: np.ndarray) -> list[int]:
-    """Convert Q8 integer logits to a 24-bit integer CDF using only integer LUTs."""
+def logits_q8_to_weights(logits_q8: np.ndarray) -> np.ndarray:
+    """Convert Q8 integer logits to unnormalized integer probability weights (int64)."""
     max_l = int(np.max(logits_q8))
     delta = np.clip(max_l - logits_q8, 0, EXP_LUT_MAX_Q8)
-    weights = EXP_NEG_LUT[delta]
-    return counts_to_cdf(weights.tolist())
+    return EXP_NEG_LUT[delta].astype(np.int64)
+
+
+def logits_q8_to_cdf(logits_q8: np.ndarray) -> list[int]:
+    """Convert Q8 integer logits to a 24-bit integer CDF using only integer LUTs."""
+    return counts_to_cdf(logits_q8_to_weights(logits_q8).tolist())
 
 
 class HFRWKVInt8Model(IntegerTokenModel):
@@ -309,6 +314,7 @@ class HFRWKVInt8Model(IntegerTokenModel):
         use_copy_cache: bool = True,
         copy_window: int = 1024,
         use_fast_weights: bool = True,
+        use_match_model: bool = True,
     ) -> None:
         from hf_ai_modem.l4_codec.fast_weights import IntegerFastWeights
 
@@ -325,6 +331,9 @@ class HFRWKVInt8Model(IntegerTokenModel):
             if use_fast_weights
             else None
         )
+        # LZP match expert is an independent deterministic pure-integer component:
+        # controlled by use_match_model alone (works with or without fast weights).
+        self.match_model = IntegerLZPMatchModel() if use_match_model else None
         self._h_q15: list[np.ndarray] = []
         self._prev_time_q12: list[np.ndarray] = []
         self._prev_chan_q12: list[np.ndarray] = []
@@ -397,6 +406,8 @@ class HFRWKVInt8Model(IntegerTokenModel):
             self.copy_cache.reset()
         if self.fast_weights is not None:
             self.fast_weights.reset()
+        if self.match_model is not None:
+            self.match_model.reset()
         # Prime with <BOS>/<EOS>=256
         self._cur_logits_q8 = self._run_step(256)
         self._refresh_final_logits()
@@ -404,12 +415,19 @@ class HFRWKVInt8Model(IntegerTokenModel):
             self.step(int(tok))
 
     def next_cdf(self) -> list[int]:
-        return logits_q8_to_cdf(self._final_logits_q8)
+        weights = logits_q8_to_weights(self._final_logits_q8)
+        if self.match_model is not None:
+            pred, match_len, context_len = self.match_model.predict()
+            if pred >= 0:
+                weights = self.match_model.apply_to_weights(weights, pred, match_len, context_len)
+        return counts_to_cdf(weights.tolist())
 
     def step(self, token_id: int) -> None:
         if self.fast_weights is not None:
             self.fast_weights.update(token_id, self._final_logits_q8)
         if self.copy_cache is not None:
             self.copy_cache.step(token_id)
+        if self.match_model is not None:
+            self.match_model.observe(token_id)
         self._cur_logits_q8 = self._run_step(token_id)
         self._refresh_final_logits()
