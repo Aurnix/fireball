@@ -266,3 +266,66 @@ def test_500hz_mcs0_and_2700hz_wide_ssb_mcs6_mcs7() -> None:
         max_rvs=2,
     )
     assert res7.ok and res7.rv_used == 1 and res7.payload == msg7
+
+
+def test_scfde_blind_rx_noise_estimation_across_regimes() -> None:
+    """Regression guard: blind RX (known_noise_var=None) must decode cleanly without noise collapse."""
+    from hf_ai_modem.modem import make_ldpc_for_mcs
+
+    # 1. Low-SNR narrowband 500 Hz MCS 0 @ -10 dB AWGN (blind)
+    msg_low = b"Blind500Hz"
+    res_low = run_scfde_ir_harq_loopback(
+        msg_low,
+        mcs_id=0,
+        profile="scfde_500",
+        channel_fn=lambda iq, rv: (
+            add_awgn_snr2500(iq, -10.0, rng=np.random.default_rng(6100 + rv))[0],
+            None,
+        ),
+        max_rvs=3,
+    )
+    assert res_low.ok and res_low.payload == msg_low
+    assert res_low.diag is not None
+    assert 0.5 < res_low.diag.est_eff_noise_var < 15.0
+
+    # 2. Mid-SNR 2.4 kHz MCS 3 under QRN + CW QRM (blind)
+    msg_qrm = b"Blind RX QRN + CW QRM survival check across 2400 Hz passband!"
+
+    def _blind_qrm(tx_iq: np.ndarray, rv: int):
+        g = np.random.default_rng(6200 + rv)
+        noisy, _ = add_awgn_snr2500(tx_iq, 6.0, rng=g)
+        noisy = add_middleton_qrn(noisy, impulse_prob=0.008, impulse_ratio_db=28.0, burst_len=4, rng=g)
+        noisy = add_cw_qrm(noisy, offset_hz=-420.0, sir_db=-10.0, duty_cycle=0.85, rng=g)
+        return noisy, None
+
+    res_qrm = run_scfde_ir_harq_loopback(
+        msg_qrm,
+        mcs_id=3,
+        profile="scfde_2400",
+        channel_fn=_blind_qrm,
+        max_rvs=3,
+    )
+    assert res_qrm.ok and res_qrm.payload == msg_qrm
+    assert res_qrm.diag is not None
+    assert 0.05 < res_qrm.diag.est_eff_noise_var < 5.0
+
+    # 3. High-SNR 2.4 kHz MCS 10 (64-QAM) with quiet lead-in @ +20 dB AWGN (blind)
+    ldpc10 = make_ldpc_for_mcs(10, profile="scfde_2400")
+    msg_hi = np.random.default_rng(6300).bytes((ldpc10.k_bits // 8) - 6)
+
+    def _blind_hi(tx_iq: np.ndarray, rv: int):
+        padded = np.concatenate([np.zeros(600, dtype=np.complex64), tx_iq])
+        noisy, _ = add_awgn_snr2500(padded, 20.0, rng=np.random.default_rng(6300 + rv))
+        return noisy, None
+
+    res_hi = run_scfde_ir_harq_loopback(
+        msg_hi,
+        mcs_id=10,
+        profile="scfde_2400",
+        clip_papr_db=5.6,
+        channel_fn=_blind_hi,
+        max_rvs=2,
+    )
+    assert res_hi.ok and res_hi.rv_used == 1 and res_hi.payload == msg_hi
+    assert res_hi.diag is not None
+    assert 1e-3 <= res_hi.diag.est_eff_noise_var < 0.05

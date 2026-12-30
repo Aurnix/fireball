@@ -304,16 +304,26 @@ def lmmse_smooth_uw_channels(
     R = (rho ** np.abs(idx[:, None] - idx[None, :])).astype(np.float64)
     A = R + lam * np.eye(T, dtype=np.float64)
     try:
-        u = np.linalg.solve(A, h_list.astype(np.complex128))
+        A_inv = np.linalg.inv(A)
     except np.linalg.LinAlgError:
         return (h_list, None) if return_stats else h_list
+    u = A_inv @ h_list.astype(np.complex128)
     out = (h_list.astype(np.complex128) - lam * u).astype(np.complex64)
     if not return_stats:
         return out
-    # Effective number of UW snapshots averaged (participation ratio of a Wiener row).
-    w_row = R[0] - lam * np.linalg.solve(A, R[0].astype(np.complex128)).real
-    denom = float(np.sum(np.abs(w_row) ** 2))
+    # Exact smoother matrix W = I - lam * A^-1 = R (R + lam I)^-1.
+    I_minus_W = lam * A_inv
+    W = np.eye(T, dtype=np.float64) - I_minus_W
+    # Effective number of UW snapshots averaged (participation ratio of row 0).
+    w_row = W[0]
+    denom = float(np.sum(w_row * w_row))
     eff_win = float((np.sum(w_row) ** 2) / denom) if denom > 1e-12 else 1.0
+    # Unbiased residual noise-variance scaling: E|| (I - W) n ||^2 / T = sigma2 * resid_df.
+    resid_df = float(np.sum(I_minus_W * I_minus_W)) / float(T)
+    # Exact posterior tap-error variance factor for midpoint h_mid[b] = 0.5*(h[b] + h[b+1]).
+    w_diag = np.diag(W)
+    w_sub = np.diag(W, k=1)
+    mid_post_factor = np.clip(0.25 * (w_diag[:-1] + w_diag[1:] + 2.0 * w_sub), 1.0 / T, 1.0)
     return out, {
         "n_snapshots": T,
         "pilot_noise_var": sigma2,
@@ -321,6 +331,8 @@ def lmmse_smooth_uw_channels(
         "rho": rho,
         "lambda": lam,
         "eff_avg_snapshots": eff_win,
+        "resid_df": resid_df,
+        "mid_post_factor": mid_post_factor,
     }
 
 
@@ -594,7 +606,9 @@ def rx_demod_scfde_burst(
     else:
         psd_quiet = None
 
-    # Measure scalar symbol noise variance from UW pilot residual
+    # Measure scalar symbol noise variance from UW pilot residual, corrected for
+    # W2's exact smoothing leverage tr((I - W)^2)/T (avoiding legacy ~2x inflation at 500 Hz
+    # and avoiding residual collapse when W -> I at high SNR).
     if n_blocks >= 1:
         pilot_obs = np.stack(
             [
@@ -604,8 +618,15 @@ def rx_demod_scfde_burst(
         )
         pred_pilots = np.fft.ifft(np.fft.fft(h_list, axis=1) * chu_fft[None, :], axis=1)
         err = pilot_obs - pred_pilots
-        df_corr = uw_pilot / max(uw_pilot - 2.0, 1.0)
-        est_sym_nv = float(np.mean(np.abs(err) ** 2)) * df_corr
+        if chan_wiener_stats is not None:
+            resid_df = float(chan_wiener_stats["resid_df"])
+            if resid_df >= 0.15:
+                est_sym_nv = float(np.mean(np.abs(err) ** 2)) / resid_df
+            else:
+                est_sym_nv = float(chan_wiener_stats["pilot_noise_var"]) * float(uw_pilot)
+        else:
+            df_corr = uw_pilot / max(uw_pilot - 2.0, 1.0)
+            est_sym_nv = float(np.mean(np.abs(err) ** 2)) * df_corr
     else:
         est_sym_nv = 0.05
 
@@ -619,10 +640,21 @@ def rx_demod_scfde_burst(
         blk_mat = rx_syms[: n_blocks * blk_syms].reshape(n_blocks, blk_syms)
         blk_psd = np.mean(np.abs(np.fft.fft(blk_mat, axis=1)) ** 2, axis=0) / blk_syms
         med_psd = float(np.median(blk_psd))
-        qrm_excess = np.maximum(0.0, blk_psd - 3.5 * med_psd)
+        # 5x median threshold avoids false QRM notching on clean high-SNR shaped data
+        qrm_excess = np.maximum(0.0, blk_psd - 5.0 * med_psd)
         noise_psd_blk = np.full(blk_syms, scalar_nv, dtype=np.float64) + qrm_excess
         if psd_quiet is not None:
-            noise_psd_blk = np.maximum(noise_psd_blk, psd_quiet)
+            # 5-bin spectral smoothing + 2.5x excess gate eliminates chi-square max bias
+            # on AWGN quiet lead-ins while preserving narrowband QRM/colored-noise notching.
+            k5 = np.array([0.15, 0.20, 0.30, 0.20, 0.15], dtype=np.float64)
+            q_s = np.convolve(
+                np.concatenate([psd_quiet[-2:], psd_quiet, psd_quiet[:2]]),
+                k5,
+                mode="valid",
+            )
+            gate = max(2.5 * scalar_nv, 2.5 * float(np.median(q_s)))
+            excess_q = np.maximum(0.0, q_s - gate)
+            noise_psd_blk = np.maximum(noise_psd_blk, scalar_nv + excess_q)
     else:
         noise_psd_blk = np.full(blk_syms, scalar_nv, dtype=np.float64)
 
@@ -636,6 +668,11 @@ def rx_demod_scfde_burst(
 
     n_causal = 6 if uw_pilot >= 8 else max(1, uw_pilot - 1)
     n_pre = uw_pilot - n_causal
+    mid_post_factor = (
+        chan_wiener_stats["mid_post_factor"]
+        if chan_wiener_stats is not None
+        else None
+    )
 
     for b in range(n_blocks):
         off = b * blk_syms
@@ -643,12 +680,21 @@ def rx_demod_scfde_burst(
         rx_blk_arr[b] = rx_blk
         rx_data_list.append(rx_blk[:data_syms])
 
-        h_mid = 0.5 * (h_list[b] + h_list[b + 1])
-        pk_h = float(np.max(np.abs(h_mid)))
-        tap_noise_std = float(np.sqrt(scalar_nv / (uw_pilot * 3.0)))
-        tap_thresh = max(0.10 * pk_h, min(0.45 * pk_h, 1.8 * tap_noise_std))
-        if pk_h > 0:
-            h_mid = np.where(np.abs(h_mid) >= tap_thresh, h_mid, 0.0).astype(np.complex64)
+        h_mid = (0.5 * (h_list[b] + h_list[b + 1])).astype(np.complex64)
+        post_f = float(mid_post_factor[b]) if mid_post_factor is not None else 0.5
+        err_var_b = max((scalar_nv / float(uw_pilot)) * post_f, 1e-9)
+        p = (np.abs(h_mid) ** 2).astype(np.float64)
+        pk_max = float(np.max(p))
+        if pk_max > 0.0:
+            # Peak-guarded sparse tap gating driven by W2's exact posterior variance:
+            # W2 already applies temporal LMMSE shrinkage, so avoid double-shrinking the
+            # surviving taps — zero noise-only taps (< 2.6x posterior variance or
+            # < -20 dB of peak) while always retaining taps within 6 dB of the peak.
+            keep = (p >= max(2.6 * err_var_b, 0.01 * pk_max)) | (p >= 0.25 * pk_max)
+            h_mid = np.where(keep, h_mid, 0.0).astype(np.complex64)
+            n_active = max(int(np.sum(keep)), 1)
+        else:
+            n_active = 1
         h_time_arr[b] = h_mid
 
         h_pad = np.zeros(blk_syms, dtype=np.complex64)
@@ -658,10 +704,12 @@ def rx_demod_scfde_burst(
         h_freq = np.fft.fft(h_pad)
         h_freq_arr[b] = h_freq
 
-        eq_blk = noise_whitened_mmse_fde(rx_blk, h_freq, noise_psd_blk)
+        # Robust MMSE: include residual CSI-estimation error energy in the FDE noise floor.
+        noise_psd_fde = noise_psd_blk + (err_var_b * float(n_active))
+        eq_blk = noise_whitened_mmse_fde(rx_blk, h_freq, noise_psd_fde)
 
         h2 = (np.abs(h_freq) ** 2).astype(np.float64)
-        denom = h2 + np.maximum(noise_psd_blk, 1e-9)
+        denom = h2 + np.maximum(noise_psd_fde, 1e-9)
         mu_mmse = max(float(np.mean(h2 / denom)), 0.05)
         eq_blk = (eq_blk / np.float32(mu_mmse)).astype(np.complex64)
 
