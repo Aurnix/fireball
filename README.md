@@ -57,18 +57,26 @@ git clone https://github.com/Aurnix/fireball.git
 cd fireball
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e ".[codec,dev]"
+pip install -e ".[audio,codec,dev]"
 
 # Download SHA-256-verified INT8 weights (~7.3 MB) from GitHub Release v0.2.0
 python scripts/download_models.py
 
-# Run full 34-test determinism, PHY, LDPC/OSD, Neural RX & L4 suite
+# Run full 68-test determinism, PHY, LDPC/OSD, Neural RX, L4 & live ARQ daemon suite
 python -m pytest -v
+
+# List soundcards & run a two-station 48 kHz live-audio ARQ loopback session
+fireball devices
+fireball loopback --snr 10 --payload-bytes 1536 --burst 1
+
+# Start live soundcard + Hamlib rigctld ARQ daemon (TCP TNC on 127.0.0.1:8300/8301)
+fireball daemon --call K6PGV --in-dev "USB" --out-dev "USB" --rigctld 127.0.0.1:4532 --cwid
 
 # Run live benchmarks
 python benchmarks/bench_compression.py
 python benchmarks/bench_task_vectors.py
 python benchmarks/bench_snr_sweep_2400.py
+python benchmarks/bench_live_session.py
 ```
 
 ---
@@ -77,16 +85,16 @@ python benchmarks/bench_snr_sweep_2400.py
 
 - [`SPEC.md`](SPEC.md) — Protocol specification & architecture
 - [`models/MANIFEST.json`](models/MANIFEST.json) — SHA-256 pins & public release URLs for all normative artifacts
-- `src/hf_ai_modem/` — Python reference implementation (`l1_sim/`, `l2_phy/`, `l3_link/`, `l4_codec/`, `io/`, `modem.py`)
+- `src/hf_ai_modem/` — Python reference implementation (`l1_sim/`, `l2_phy/`, `l3_link/`, `l4_codec/`, `arq/`, `io/`, `cli.py`, `modem.py`)
 - `scripts/` — Training, NAS corpus builder, task-vector extraction, and model download scripts
-- `benchmarks/` — Reproducible compression, task-vector, PHY, and full SNR sweep benchmarks
+- `benchmarks/` — Reproducible compression, task-vector, PHY, SNR sweep, and live whole-session benchmarks
 - [`HILLCLIMB.md`](HILLCLIMB.md) — L4 hillclimb session report (2026-12-30): Modal harness, screen→full calibration, agent rounds, INT8 gate failure analysis
-- `tests/` — 34 unit & end-to-end loopback tests
+- `tests/` — 68 unit & end-to-end loopback / live-daemon tests
 
 ## Status & Next Milestones
 
-- **Done:** Phases 1–4 complete in Python (L4 v2 INT8 RWKV + Fast Weights + Task Vectors, 14-rung zero-gap PHY, 5G-NR LDPC + OSD-2 + 5 s interleaving, Phase 4 INT8 CNN RX trained on real X6100 IQ).
-- **Next:** Live connected-mode ARQ soundcard/`rigctld` daemon & two-station over-the-air verification, followed by Phase 5 C99 + ARMv7 NEON port for standalone Xiegu X6100 deployment.
+- **Done:** Phases 1–4 complete in Python (L4 v2 INT8 RWKV + CopyCache + LZP + Fast Weights + Task Vectors, 14-rung zero-gap PHY, 5G-NR LDPC + OSD-2 + 5 s interleaving, Phase 4 INT8 CNN RX trained on real X6100 IQ) **plus live soundcard / OpenX6X00 `/run/ardop.sock` + Hamlib `rigctld` connected-mode ARQ daemon, TCP TNC server, and `fireball` CLI**.
+- **Next:** Two-station over-the-air RF bench test (PC ↔ X6100), L4 v0.3 INT8 transient-activation unlock (`-0.135 bpb`), and Phase 5 C99 + ARMv7 NEON port for standalone Xiegu X6100 deployment.
 
 ## License
 

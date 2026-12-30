@@ -592,7 +592,11 @@ def rx_demod_scfde_burst(
         h_list, chan_wiener_stats = lmmse_smooth_uw_channels(h_list, return_stats=True)
 
     # 7. Estimate per-bin block-length Noise + QRM PSD
-    pre_syms = prof.preamble_cp_len + 2 * prof.preamble_half_len + 4
+    # Back off past the preamble + TX internal lead_silence_syms (16/32) + TX/RX RRC &
+    # passband DDC FIR pre-ringing so soft-clip/filter residuals in `lead_silence` never
+    # contaminate the quiet-lead noise spectrum.
+    tx_lead_syms = 16 if eff_sps >= 20 else 32
+    pre_syms = prof.preamble_cp_len + 2 * prof.preamble_half_len + tx_lead_syms + 16
     quiet_end = max(0, int(payload_start - pre_syms * eff_sps))
     if enable_noise_whitening and quiet_end >= 12 * eff_sps:
         q_syms = mf_derot[max(0, quiet_end - blk_syms * eff_sps) : quiet_end : eff_sps]
@@ -630,11 +634,15 @@ def rx_demod_scfde_burst(
     else:
         est_sym_nv = 0.05
 
+    # Scale-invariant noise floor so arbitrary soundcard/radio AF gain levels (0.02..1.0)
+    # preserve full +30 dB high-SNR dynamic range instead of hitting an absolute 1e-4 ceiling.
+    sig_pow_ref = max(float(np.mean(np.abs(h_list) ** 2)) * float(uw_pilot), 1e-6)
+    nv_floor = 1e-4 * sig_pow_ref
     if known_noise_var is not None:
         sym_nv_ref = known_noise_var / eff_sps
-        scalar_nv = max(0.5 * sym_nv_ref + 0.5 * est_sym_nv, 1e-4)
+        scalar_nv = max(0.5 * sym_nv_ref + 0.5 * est_sym_nv, nv_floor)
     else:
-        scalar_nv = max(est_sym_nv, 1e-4)
+        scalar_nv = max(est_sym_nv, nv_floor)
 
     if enable_noise_whitening and n_blocks >= 4:
         blk_mat = rx_syms[: n_blocks * blk_syms].reshape(n_blocks, blk_syms)

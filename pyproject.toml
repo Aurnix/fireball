@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Fireball: open-source AI-powered HF ARQ digital protocol (UW-SC-FDE + 100 Hz Deep Floor + pure-integer HF-RWKV-INT8)"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
@@ -19,7 +19,13 @@ Homepage = "https://github.com/Aurnix/fireball"
 Repository = "https://github.com/Aurnix/fireball"
 Releases = "https://github.com/Aurnix/fireball/releases"
 
+[project.scripts]
+fireball = "hf_ai_modem.cli:main"
+
 [project.optional-dependencies]
+audio = [
+    "sounddevice>=0.4",
+]
 codec = [
     "zstandard>=0.22",
 ]
