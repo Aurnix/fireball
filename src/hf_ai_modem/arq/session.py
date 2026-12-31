@@ -197,6 +197,7 @@ class DaemonConfig:
     packet_mode: bool = False              # Dedicated raw packet station, separate from connected ARQ
     packet_token_start: int | None = None  # Repeatable offline tests only
     packet_retry_mcs: int | None = None    # Optional lower rate after a missed receipt
+    variable_burst: bool = False           # Shorten the final codeword of a Direct packet
 
 
 @dataclass
@@ -229,6 +230,7 @@ class SessionMetrics:
     packet_duplicates: int = 0
     mcs_history: list[int] = field(default_factory=list)
     snr_history_db: list[float] = field(default_factory=list)
+    packet_block_history: list[int] = field(default_factory=list)
 
     @property
     def total_air_s(self) -> float:
@@ -355,6 +357,8 @@ class FireballDaemon:
         # Metrics & thread lifecycle
         self.metrics = SessionMetrics()
         self._packet = None
+        if self.cfg.variable_burst and not self.cfg.packet_mode:
+            raise ValueError("Variable bursts require packet_mode=True")
         if self.cfg.packet_mode:
             from .packet_link import PacketLink
 
@@ -444,6 +448,8 @@ class FireballDaemon:
                 "packet_attempts": self.metrics.packet_attempts,
                 "packet_acked": self.metrics.packet_acked,
                 "packet_duplicates": self.metrics.packet_duplicates,
+                "variable_burst": self.cfg.variable_burst,
+                "packet_block_history": list(self.metrics.packet_block_history),
                 "tx_buffer_bytes": queued,
                 "tx_app_bytes": self.metrics.tx_app_bytes,
                 "tx_wire_bytes": self.metrics.tx_wire_bytes,

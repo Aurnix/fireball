@@ -13,14 +13,15 @@ import time
 
 import numpy as np
 
-from hf_ai_modem.arq.packet import packet_capacity
+from hf_ai_modem.arq import packet
 from hf_ai_modem.arq.session import (
     DaemonConfig,
     FireballDaemon,
+    SessionMetrics,
     load_default_l4_codec,
     load_default_neural_rx,
 )
-from hf_ai_modem.constants import PASSBAND_CENTER_HZ, SNR_REF_BW_HZ
+from hf_ai_modem.constants import PASSBAND_CENTER_HZ, SCFDE_PROFILES, SNR_REF_BW_HZ
 from hf_ai_modem.io.audio_dsp import baseband_to_passband, passband_to_baseband
 from hf_ai_modem.io.rigctld import NullPTTController, RigctldClient
 from hf_ai_modem.io.soundcard import (
@@ -263,7 +264,7 @@ def _packet_slots(args: argparse.Namespace, messages: Sequence[bytes]) -> int:
     if len(messages) != 1:
         raise ValueError("--packet accepts exactly one message")
 
-    capacity = packet_capacity(args.fixed_mcs)
+    capacity = packet.packet_capacity(args.fixed_mcs)
     size = len(messages[0])
     if size > 5 * capacity:
         raise ValueError(
@@ -271,6 +272,42 @@ def _packet_slots(args: argparse.Namespace, messages: Sequence[bytes]) -> int:
             f"{5 * capacity} bytes in five slots. Reduce --payload-bytes or use connected mode."
         )
     return (size + capacity - 1) // capacity
+
+
+def _packet_block_report(args: argparse.Namespace, m: SessionMetrics) -> dict:
+    """Verify the waveform history before crediting any saved data airtime."""
+    profile = SCFDE_PROFILES["scfde_2400"]
+    per_slot = profile.blocks_per_subframe
+    blocks = m.packet_block_history
+    attempts = m.packet_attempts
+    if not (1 <= attempts <= 3 and attempts == len(blocks) == len(m.mcs_history)
+            == m.tx_data_bursts == m.tx_control_bursts):
+        raise RuntimeError("Inconsistent packet attempt counters")
+    slots = []
+    for index, (mcs, count) in enumerate(zip(m.mcs_history, blocks)):
+        rate = args.retry_mcs if index and args.retry_mcs is not None else args.fixed_mcs
+        if mcs != rate or type(count) is not int:
+            raise RuntimeError("Inconsistent packet rate or block history")
+        required = 1 + (m.tx_wire_bytes - 1) // packet.packet_capacity(mcs)
+        # The third and final attempt uses full slots for compatibility.
+        expected = (packet.plan_blocks(mcs, m.tx_wire_bytes)
+                    if args.variable_burst and index < 2 else required * per_slot)
+        if not 1 <= required <= 5 or count != expected or math.ceil(count / per_slot) != required:
+            raise RuntimeError("Inconsistent packet block history")
+        slots.append(required)
+    # A late receipt may acknowledge an earlier attempt at a different MCS.
+    if sum(slots) != m.tx_subframes_sent or m.tx_subframes_acked not in slots:
+        raise RuntimeError("Inconsistent packet slot counters")
+    full = sum(slots) * per_slot
+    report = {
+        "variable_burst": args.variable_burst,
+        "packet_block_history": blocks,
+        "packet_full_blocks": full,
+        "packet_saved_s": (full - sum(blocks)) * profile.block_syms / profile.fs_sym,
+    }
+    if args.retry_mcs is not None:
+        report.update(retry_mcs=args.retry_mcs, packet_slot_history=slots)
+    return report
 
 
 def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
@@ -282,6 +319,8 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         raise ValueError("Channel parameters must be finite")
     if args.retry_mcs is not None and not args.packet:
         raise ValueError("--retry-mcs requires --packet")
+    if args.variable_burst and not args.packet:
+        raise ValueError("--variable-burst requires --packet")
     burst = _packet_slots(args, messages) if args.packet else args.burst
     l4 = None if args.no_l4 else load_default_l4_codec()
     if not args.no_l4 and l4 is None:
@@ -310,7 +349,7 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         disc_timeout_s=4.0,
     )
     if args.packet:
-        settings.update(packet_mode=True, packet_token_start=args.seed & 0xFFFF,
+        settings.update(packet_mode=True, variable_burst=args.variable_burst, packet_token_start=args.seed & 0xFFFF,
                         packet_retry_mcs=args.retry_mcs, ack_timeout_s=2.5)
     cfg_a = DaemonConfig(callsign=args.call_a, **settings)
     cfg_b = DaemonConfig(callsign=args.call_b, **settings)
@@ -382,11 +421,7 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         result.update(packet_receipts_sent=receipts, packet_duplicates=peer.packet_duplicates,
                       control_s=control_s, turnaround_s=turns, seconds=seconds,
                       raw_bps=8 * wire_n / seconds, effective_bps=8 * app_bytes / seconds)
-        if args.retry_mcs is not None:
-            from hf_ai_modem.arq.packet import packet_capacity
-            result.update(retry_mcs=args.retry_mcs, packet_slot_history=[
-                1 + (wire_n - 1) // packet_capacity(mcs) for mcs in m.mcs_history
-            ])
+        result.update(_packet_block_report(args, m))
     return result
 
 
@@ -406,6 +441,9 @@ def _cmd_loopback(args: argparse.Namespace) -> int:
         print(f"Packet PASS | {args.channel.upper()} SNR={args.snr:+.1f} dB | MCS path {result['mcs']}")
         print(f"  Payload: {result['app_bytes']} B raw | Initial slots: {result['burst']} | "
               f"Attempts: {result['packet_attempts']} | Receipt verified")
+        mode = "variable" if result["variable_burst"] else "full"
+        print(f"  Data blocks per attempt ({mode}): {result['packet_block_history']} | "
+              f"Full slots: {result['packet_full_blocks']} blocks | Saved: {result['packet_saved_s']:.3f} s")
         print(f"  Simulated airtime including receipt and turnaround: {result['seconds']:.3f} s")
         print(f"  Packet net: {result['raw_bps']:,.1f} bps RAW")
         return 0
@@ -472,6 +510,9 @@ def build_parser() -> argparse.ArgumentParser:
                           "Uses fast control and chooses 1..5 slots automatically, ignoring --burst.")
     p_l.add_argument("--retry-mcs", type=int, choices=range(3, 10),
                      help="With --packet, repeat at this lower MCS if the first receipt is missing")
+    p_l.add_argument("--variable-burst", action="store_true",
+                     help="With --packet, shorten the final slot to fit the data. The third attempt uses "
+                          "full slots at the retry MCS if configured, otherwise at the initial MCS.")
     p_l.add_argument("--json", action="store_true", help="Emit one JSON result with unrounded simulated airtime")
     p_l.add_argument("--fixed-mcs", type=int, default=None)
     p_l.add_argument("--payload-bytes", type=int, default=5120, help="Synthetic email payload size (B)")

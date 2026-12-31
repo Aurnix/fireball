@@ -25,13 +25,12 @@ if TYPE_CHECKING:
 
 @dataclass
 class _Flight:
-    iq: np.ndarray
-    receipt: ControlFrame
-    slots: int
-    mcs: int
-    limit: int
-    retry: tuple[ControlFrame, bytes] | None = None
-    first_receipt: ControlFrame | None = None
+    payload: bytes
+    requests: tuple[ControlFrame, ...]
+    # Only receipts for a waveform actually sent may confirm this delivery.
+    receipts: dict[ControlFrame, int] = field(default_factory=dict)
+    encoded: ControlFrame | None = None
+    iq: np.ndarray | None = None
     deadline: float = 0.0
     done: Event = field(default_factory=Event)
     acked: bool = False
@@ -60,6 +59,30 @@ class PacketLink:
         self.request = None
         self.station._detector.set_expected_data(None, None)
 
+    def _requests(self, peer: str, size: int, mcs: int, attempts: int) -> tuple[ControlFrame, ...]:
+        """Validate all rates before keying, but only encode a retry when needed."""
+        cfg = self.station.cfg
+        retry = cfg.packet_retry_mcs
+        if retry is not None and (type(retry) is not int or not 3 <= retry < mcs or attempts < 2):
+            raise ValueError("Choose a lower retry MCS of at least 3 and allow at least two attempts")
+
+        def request(rate: int, shorten: bool) -> ControlFrame:
+            capacity = packet.packet_capacity(rate)
+            slots = (size + capacity - 1) // capacity
+            if slots > 5:
+                which = "retry " if rate != mcs else ""
+                raise ValueError(f"Direct packet exceeds {capacity * 5} bytes at {which}MCS {rate}")
+            blocks = packet.plan_blocks(rate, size) if shorten else None
+            return packet.make_request(cfg.callsign, peer, self._token, rate, slots, blocks=blocks)
+
+        first = request(mcs, cfg.variable_burst)
+        if attempts == 1:
+            return (first,)
+        # Only the final retry forces full slots for older Direct receivers.
+        rate = retry if retry is not None else mcs
+        middle = request(rate, cfg.variable_burst) if retry and attempts > 2 else first
+        return (first,) + (middle,) * (attempts - 2) + (request(rate, False),)
+
     def send(self, peer: str, payload: bytes, mcs: int, attempts: int) -> bool:
         from .session import SessionMetrics
 
@@ -75,29 +98,13 @@ class PacketLink:
             raise ValueError("Choose 1 to 5 attempts")
         if not isfinite(st.cfg.ack_timeout_s) or not 0 < st.cfg.ack_timeout_s <= 30:
             raise ValueError("Packet receipt timeout must be positive and at most 30 s")
-        capacity = packet.packet_capacity(mcs)
-        slots = (len(payload) + capacity - 1) // capacity
-        if slots > 5:
-            raise ValueError(f"Direct packet exceeds {capacity * 5} bytes at MCS {mcs}")
-        retry_mcs = st.cfg.packet_retry_mcs
-        if retry_mcs is not None:
-            if type(retry_mcs) is not int or not 3 <= retry_mcs < mcs or attempts < 2:
-                raise ValueError("Choose a lower retry MCS of at least 3 and allow at least two attempts")
-            retry_cap = packet.packet_capacity(retry_mcs)
-            retry_slots = (len(payload) + retry_cap - 1) // retry_cap
-            if retry_slots > 5:
-                raise ValueError(f"Packet exceeds five slots at retry MCS {retry_mcs}")
         with st._lock:
             if (not st._thread or not st._thread.is_alive() or st._stop_ev.is_set()
                     or current_thread() is st._thread):
                 raise RuntimeError("Call send_packet from outside a running daemon")
             if self.flight or self.request:
                 raise RuntimeError("Packet station busy")
-            frame = packet.make_request(st.cfg.callsign, peer, self._token, mcs, slots)
-            tx = _Flight(packet.encode_packet(frame, payload), packet.make_receipt(frame, payload),
-                         slots, mcs, attempts)
-            if retry_mcs is not None:
-                tx.retry = (packet.make_request(st.cfg.callsign, peer, self._token, retry_mcs, retry_slots), payload)
+            tx = _Flight(payload, self._requests(peer, len(payload), mcs, attempts))
             self._token = (self._token + 1) & 0xffff
             st.metrics = SessionMetrics(session_start_mono=monotonic(),
                                         tx_app_bytes=len(payload), tx_wire_bytes=len(payload))
@@ -122,7 +129,7 @@ class PacketLink:
             if tx is None or now < tx.deadline:
                 return
             m = st.metrics
-            if m.packet_attempts >= tx.limit:
+            if m.packet_attempts >= len(tx.requests):
                 m.disconnected_mono = now
                 self.cancel()
                 st._emit("PACKET_TIMEOUT", attempts=m.packet_attempts)
@@ -130,18 +137,19 @@ class PacketLink:
         try:
             # Re-encode only when necessary. The same token and bytes identify
             # a retry even when both the data rate and the slot count change.
-            if m.packet_attempts and tx.retry is not None:
-                frame, payload = tx.retry
-                tx.retry = None
-                tx.first_receipt = tx.receipt
-                tx.receipt = packet.make_receipt(frame, payload)
-                _, tx.mcs, tx.slots = packet.parse_request(frame)
-                tx.iq = packet.encode_packet(frame, payload)
+            frame = tx.requests[m.packet_attempts]
+            _, mcs, slots = packet.parse_request(frame)
+            blocks = packet.request_blocks(frame)
+            if frame != tx.encoded:
+                tx.iq = packet.encode_packet(frame, tx.payload)
+                tx.encoded = frame
             with st._lock:
                 if self.flight is not tx:
                     return
                 m.packet_attempts += 1
-                m.mcs_history.append(tx.mcs)
+                m.mcs_history.append(mcs)
+                m.packet_block_history.append(blocks)
+            assert tx.iq is not None
             duration = st._transmit_iq(tx.iq, is_control=False)
         except Exception as exc:
             with st._lock:
@@ -159,7 +167,8 @@ class PacketLink:
             m.air_tx_data_s -= packet.HEADER_SECONDS
             m.tx_control_bursts += 1
             m.fast_controls += 1
-            m.tx_subframes_sent += tx.slots
+            m.tx_subframes_sent += slots
+            tx.receipts[packet.make_receipt(frame, tx.payload)] = slots
             tx.deadline = monotonic() + st.cfg.ack_timeout_s
 
     def receive(self, burst: DetectedBurst) -> None:
@@ -174,7 +183,7 @@ class PacketLink:
         with self.station._lock:
             if frame.frame_type is ControlFrameType.PACKET_ACK:
                 self._receipt(frame)
-            elif frame.frame_type is ControlFrameType.PACKET_REQ:
+            elif packet.is_packet_request(frame):
                 self._header(frame)
 
     def _receipt(self, frame: ControlFrame) -> None:
@@ -182,7 +191,7 @@ class PacketLink:
 
         st = self.station
         tx = self.flight
-        if tx is None or not tx.deadline or frame not in (tx.receipt, tx.first_receipt):
+        if tx is None or frame not in tx.receipts:
             return
         m = st.metrics
         m.air_rx_s += _burst_seconds(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
@@ -190,7 +199,7 @@ class PacketLink:
             m.air_turnaround_s += st.cfg.turnaround_s / 2
         m.rx_control_bursts += 1
         m.fast_controls += 1
-        m.tx_subframes_acked = tx.slots
+        m.tx_subframes_acked = tx.receipts[frame]
         m.packet_acked = tx.acked = True
         m.disconnected_mono = monotonic()
         self.flight = None
@@ -205,14 +214,15 @@ class PacketLink:
                 or frame.src_call == st.cfg.callsign or st._max_mcs < 10):
             return
         try:
-            _, mcs, slots = packet.parse_request(frame)
+            _, mcs, _ = packet.parse_request(frame)
+            blocks = packet.request_blocks(frame)
         except ValueError:
             return
         prof = scfde_profile_for_mcs(mcs)
-        duration = _burst_seconds(prof, slots * prof.blocks_per_subframe)
+        duration = _burst_seconds(prof, blocks)
         self.request = frame
         self._expires = monotonic() + duration + 1.0
-        st._configure_rx_detector_locked(mcs, slots)
+        st._detector.set_expected_data(prof.name, blocks)
         m = st.metrics
         m.rx_control_bursts += 1
         m.fast_controls += 1
@@ -228,14 +238,14 @@ class PacketLink:
             frame = self.request
             if frame is None or monotonic() > self._expires:
                 return
-            token, mcs, slots = packet.parse_request(frame)
+            token, mcs, _ = packet.parse_request(frame)
             profile = scfde_profile_for_mcs(mcs)
             if burst.profile_name != profile.name:
                 return
             st._detector.set_expected_data(None, None)
             m = st.metrics
             m.rx_data_bursts += 1
-            duration = _burst_seconds(profile, slots * profile.blocks_per_subframe)
+            duration = _burst_seconds(profile, packet.request_blocks(frame))
             m.air_rx_s += duration
             m.air_rx_data_s += duration
         data = packet.decode_packet_data(frame, burst.iq)

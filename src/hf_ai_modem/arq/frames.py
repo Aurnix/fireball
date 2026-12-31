@@ -137,6 +137,15 @@ class ControlFrameType(IntEnum):
     ACK_POLL = 9
     PACKET_REQ = 10
     PACKET_ACK = 11
+    # A shortened final codeword uses the type for MCS and cap_mcs for block count.
+    PACKET_MCS3 = 12
+    PACKET_MCS4 = 13
+    PACKET_MCS5 = 14
+    PACKET_MCS6 = 15
+    PACKET_MCS7 = 16
+    PACKET_MCS8 = 17
+    PACKET_MCS9 = 18
+    PACKET_MCS10 = 19
 
 
 _ADDR_FRAME_TYPES = frozenset(
@@ -147,6 +156,14 @@ _ADDR_FRAME_TYPES = frozenset(
         ControlFrameType.PING,
         ControlFrameType.PONG,
         ControlFrameType.PACKET_REQ,
+        ControlFrameType.PACKET_MCS3,
+        ControlFrameType.PACKET_MCS4,
+        ControlFrameType.PACKET_MCS5,
+        ControlFrameType.PACKET_MCS6,
+        ControlFrameType.PACKET_MCS7,
+        ControlFrameType.PACKET_MCS8,
+        ControlFrameType.PACKET_MCS9,
+        ControlFrameType.PACKET_MCS10,
     }
 )
 _ACK_FRAME_TYPES = frozenset({ControlFrameType.ACK, ControlFrameType.NACK, ControlFrameType.ACK_POLL})

@@ -32,6 +32,8 @@ Skywave's updated **Dispatch → Fireball → Direct packet → Compare with Fas
 
 ## Timing and results
 
+These measurements use full slots. The optional [variable burst](VARIABLE_BURST.md) extension sizes the last slot to its payload and preserves the full-slot limits above.
+
 The table uses 938 seeded random bytes, 48 kHz simulated passband audio, AWGN and seed 42. The baseline already uses the fast controls from commit `e04a7c3`. Each pair used the minimum slots for that MCS. All paired transfers passed the byte comparison on the first attempt.
 
 | SNR | MCS | Slots | Fast connected | Direct | Rate change |

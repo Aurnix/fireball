@@ -10,7 +10,7 @@ import numpy as np
 from hf_ai_modem.arq.frames import ControlFrame, ControlFrameType, encode_control_burst, pack_callsign
 from hf_ai_modem.constants import BASEBAND_FS_HZ, MCS_TABLE, SCFDE_PROFILES
 from hf_ai_modem.l2_phy.classical_rx import rx_demod_scfde_burst
-from hf_ai_modem.l2_phy.sc_fde_tx import sc_fde_tx_burst
+from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol, sc_fde_tx_burst
 from hf_ai_modem.l3_link.interleaver import deinterleave_llrs, interleave_bits
 from hf_ai_modem.l3_link.ldpc import NRBG2LDPC, crc32_ieee
 from hf_ai_modem.modem import (
@@ -22,57 +22,123 @@ from hf_ai_modem.modem import (
 
 _PROFILE = SCFDE_PROFILES["scfde_2400"]
 _BLOCKS = _PROFILE.blocks_per_subframe
+_MIN_BLOCKS = 4
+_MAX_SLOTS = 5
 _SLOT = struct.Struct("!HBB")  # token, zero-based slot index, total slots
 _GAP_SAMPLES = round(0.080 * BASEBAND_FS_HZ)
 HEADER_SECONDS = 0.300 + _GAP_SAMPLES / BASEBAND_FS_HZ
 
 
 def _validate_mode(mcs: int, slots: int) -> None:
-    if mcs not in range(3, 11) or slots not in range(1, 6):
+    if (type(mcs) is not int or not 3 <= mcs <= 10
+            or type(slots) is not int or not 1 <= slots <= _MAX_SLOTS):
         raise ValueError("Packets require MCS 3..10 and 1..5 slots")
 
 
-@lru_cache(maxsize=8)
-def _codec(mcs: int) -> NRBG2LDPC:
+def _slot_blocks(total: int) -> tuple[int, ...]:
+    """All but the final codeword must occupy a full slot."""
+    if type(total) is not int or not _MIN_BLOCKS <= total <= _MAX_SLOTS * _BLOCKS:
+        raise ValueError("Expected 4..95 total packet blocks")
+    full, tail = divmod(total, _BLOCKS)
+    if 0 < tail < _MIN_BLOCKS:
+        raise ValueError("A shortened final slot requires at least four blocks")
+    return (_BLOCKS,) * full + ((tail,) if tail else ())
+
+
+@lru_cache(maxsize=16)
+def _codec(mcs: int, blocks: int) -> NRBG2LDPC:
+    return make_ldpc_for_mcs(mcs, profile=_PROFILE, blocks_per_codeword=blocks)
+
+
+def packet_capacity(mcs: int, blocks: int = _BLOCKS) -> int:
+    """Payload bytes in one slot after length, CRC32 and packet metadata."""
     _validate_mode(mcs, 1)
-    return make_ldpc_for_mcs(mcs, profile=_PROFILE)
+    if type(blocks) is not int or not _MIN_BLOCKS <= blocks <= _BLOCKS:
+        raise ValueError("A packet slot requires 4..19 blocks")
+    # Mirror make_ldpc_for_mcs byte alignment without constructing every
+    # candidate LDPC graph while planning a single transmission.
+    mode = MCS_TABLE[mcs]
+    n_tx = blocks * _PROFILE.data_syms * bits_per_constellation_symbol(mode.modulation)
+    return round(n_tx * mode.code_rate) // 8 - 6 - _SLOT.size
 
 
-def packet_capacity(mcs: int) -> int:
-    """Maximum payload bytes per slot after length, CRC32 and packet metadata."""
-    return _codec(mcs).k_bits // 8 - 6 - _SLOT.size
+def plan_blocks(mcs: int, size: int) -> int:
+    """Smallest legal total block count for a nonempty payload, up to five slots."""
+    cap = packet_capacity(mcs)
+    if type(size) is not int or not 1 <= size <= _MAX_SLOTS * cap:
+        raise ValueError(f"Packet size must be 1..{_MAX_SLOTS * cap} bytes at MCS {mcs}")
+    full = (size - 1) // cap
+    remaining = size - full * cap
+    tail = next(n for n in range(_MIN_BLOCKS, _BLOCKS + 1) if packet_capacity(mcs, n) >= remaining)
+    return full * _BLOCKS + tail
 
 
-def make_request(src: str, dst: str, token: int, mcs: int, slots: int) -> ControlFrame:
+def is_packet_request(frame: ControlFrame) -> bool:
+    """Recognize fixed and shortened packet request types before parsing geometry."""
+    return (frame.frame_type == ControlFrameType.PACKET_REQ or
+            ControlFrameType.PACKET_MCS3 <= frame.frame_type <= ControlFrameType.PACKET_MCS10)
+
+
+def make_request(
+    src: str, dst: str, token: int, mcs: int, slots: int, *, blocks: int | None = None
+) -> ControlFrame:
     """Encode a caller-supplied 16-bit nonce and burst geometry in an addressed request."""
     _validate_mode(mcs, slots)
-    if not 0 <= token <= 0xFFFF:
+    if type(token) is not int or not 0 <= token <= 0xFFFF:
         raise ValueError("Packet token must fit in 16 bits")
+    if blocks is None:
+        blocks = slots * _BLOCKS
+    if len(_slot_blocks(blocks)) != slots:
+        raise ValueError("Total packet blocks do not match slot count")
+    # Never emit an alternate header for a full-size packet.
+    if blocks == slots * _BLOCKS:
+        kind = ControlFrameType.PACKET_REQ
+        geometry = ((slots - 1) << 4) | mcs
+    else:
+        kind = ControlFrameType(ControlFrameType.PACKET_MCS3 + mcs - 3)
+        geometry = blocks
     frame = ControlFrame(
-        frame_type=ControlFrameType.PACKET_REQ,
+        frame_type=kind,
         session_id=token >> 8,
         flags=token & 0xFF,
         src_call=src.strip().upper(),
         dst_call=dst.strip().upper(),
-        cap_mcs=((slots - 1) << 4) | mcs,
+        cap_mcs=geometry,
     )
     parse_request(frame)
     return frame
 
 
-def parse_request(frame: ControlFrame) -> tuple[int, int, int]:
-    """Return (token, MCS, slots), rejecting invalid geometry before arming a capture."""
-    if frame.frame_type != ControlFrameType.PACKET_REQ:
-        raise ValueError("Expected PACKET_REQ")
+def _parse(frame: ControlFrame) -> tuple[int, int, tuple[int, ...]]:
+    if not is_packet_request(frame):
+        raise ValueError("Expected a packet request")
     if not 0 <= frame.session_id <= 255 or not 0 <= frame.flags <= 255:
         raise ValueError("Invalid packet token bytes")
     for call in (frame.src_call, frame.dst_call):
         if not call.strip():
             raise ValueError("Packet source and destination are required")
         pack_callsign(call)
-    mcs, slots = frame.cap_mcs & 15, (frame.cap_mcs >> 4) + 1
-    _validate_mode(mcs, slots)
-    return (frame.session_id << 8) | frame.flags, mcs, slots
+    if frame.frame_type == ControlFrameType.PACKET_REQ:
+        mcs, slots = frame.cap_mcs & 15, (frame.cap_mcs >> 4) + 1
+        _validate_mode(mcs, slots)
+        lengths = (_BLOCKS,) * slots
+    else:
+        mcs = 3 + frame.frame_type - ControlFrameType.PACKET_MCS3
+        lengths = _slot_blocks(frame.cap_mcs)
+        if lengths[-1] == _BLOCKS:
+            raise ValueError("Full slots must use PACKET_REQ")
+    return (frame.session_id << 8) | frame.flags, mcs, lengths
+
+
+def parse_request(frame: ControlFrame) -> tuple[int, int, int]:
+    """Return (token, MCS, slots), rejecting invalid geometry before arming a capture."""
+    token, mcs, lengths = _parse(frame)
+    return token, mcs, len(lengths)
+
+
+def request_blocks(frame: ControlFrame) -> int:
+    """Number of data blocks the receiver must capture for this packet."""
+    return sum(_parse(frame)[2])
 
 
 def make_receipt(frame: ControlFrame, payload: bytes) -> ControlFrame:
@@ -87,28 +153,39 @@ def make_receipt(frame: ControlFrame, payload: bytes) -> ControlFrame:
     )
 
 
-def _whitening(frame: ControlFrame, slots: int, n_tx: int) -> np.ndarray:
+def _whitening(frame: ControlFrame, n_tx: int) -> np.ndarray:
     # Bind every slot to the full request, including both callsigns. A packet
     # with a coincident token for another station fails the slot CRC checks.
     # Pin the generator because the mask is part of the wire format.
     rng = np.random.Generator(np.random.PCG64(crc32_ieee(frame.pack())))
-    return rng.integers(0, 2, size=(slots, n_tx), dtype=np.uint8)
+    return rng.integers(0, 2, size=n_tx, dtype=np.uint8)
+
+
+def _stripe_order(total: int) -> np.ndarray:
+    """Transmit one block per slot each round, skipping the final slot once exhausted."""
+    slots = (total + _BLOCKS - 1) // _BLOCKS
+    order = np.arange(slots * _BLOCKS).reshape(slots, _BLOCKS).T.ravel()
+    return order[order < total]
 
 
 def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
     """Build a continuous 9.6 kHz IQ transmission with one header and one data preamble."""
-    token, mcs, slots = parse_request(frame)
-    cap = packet_capacity(mcs)
-    if len(payload) > cap * slots:
-        raise ValueError(f"Packet exceeds {cap * slots} byte capacity")
-    ldpc = _codec(mcs)
-    coded = _whitening(frame, slots, ldpc.n_tx)
-    for i in range(slots):
-        chunk = _SLOT.pack(token, i, slots) + payload[i * cap : (i + 1) * cap]
+    token, mcs, lengths = _parse(frame)
+    capacity = sum(packet_capacity(mcs, n) for n in lengths)
+    if len(payload) > capacity:
+        raise ValueError(f"Packet exceeds {capacity} byte capacity")
+    codecs = [_codec(mcs, n) for n in lengths]
+    coded = _whitening(frame, sum(c.n_tx for c in codecs))
+    byte_pos = bit_pos = 0
+    for i, ldpc in enumerate(codecs):
+        cap = packet_capacity(mcs, lengths[i])
+        chunk = _SLOT.pack(token, i, len(lengths)) + payload[byte_pos : byte_pos + cap]
         info = _pack_with_crc32(chunk, ldpc.k_bits)
-        coded[i] ^= interleave_bits(ldpc.encode(info, rv=0))
-    # Stripe adjacent blocks across codewords, as in a connected ARQ window.
-    bits = coded.reshape(slots, _BLOCKS, -1).transpose(1, 0, 2).reshape(-1)
+        coded[bit_pos : bit_pos + ldpc.n_tx] ^= interleave_bits(ldpc.encode(info, rv=0))
+        byte_pos += cap
+        bit_pos += ldpc.n_tx
+    blocks = sum(lengths)
+    bits = coded.reshape(blocks, -1)[_stripe_order(blocks)].ravel()
     mode = MCS_TABLE[mcs]
     data, _ = sc_fde_tx_burst(
         bits, mode.modulation, profile=_PROFILE,
@@ -120,25 +197,30 @@ def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
 
 def decode_packet_data(frame: ControlFrame, iq: np.ndarray) -> bytes | None:
     """Blindly decode the detected data burst. Deliver only complete, CRC-valid packets."""
-    token, mcs, slots = parse_request(frame)
-    ldpc = _codec(mcs)
-    if len(iq) < slots * _BLOCKS * _PROFILE.block_syms * _PROFILE.sps:
+    token, mcs, lengths = _parse(frame)
+    blocks = sum(lengths)
+    if len(iq) < blocks * _PROFILE.block_syms * _PROFILE.sps:
         return None
+    codecs = [_codec(mcs, n) for n in lengths]
+    n_bits = sum(c.n_tx for c in codecs)
     try:
         llrs, _ = rx_demod_scfde_burst(
             iq, MCS_TABLE[mcs].modulation, profile=_PROFILE,
-            n_blocks=slots * _BLOCKS, n_coded_bits=slots * ldpc.n_tx, known_noise_var=None,
+            n_blocks=blocks, n_coded_bits=n_bits, known_noise_var=None,
         )
     except ValueError:
         return None
-    grid = llrs.reshape(_BLOCKS, slots, -1).transpose(1, 0, 2).reshape(slots, ldpc.n_tx)
-    mask = _whitening(frame, slots, ldpc.n_tx)
+    ordered = np.empty_like(llrs)
+    ordered.reshape(blocks, -1)[_stripe_order(blocks)] = llrs.reshape(blocks, -1)
+    unmasked = np.where(_whitening(frame, n_bits), -ordered, ordered)
     payload = bytearray()
-    for i, row in enumerate(grid):
-        slot_llrs = deinterleave_llrs(np.where(mask[i], -row, row))
+    bit_pos = 0
+    for i, ldpc in enumerate(codecs):
+        slot_llrs = deinterleave_llrs(unmasked[bit_pos : bit_pos + ldpc.n_tx])
+        bit_pos += ldpc.n_tx
         info, _ = ldpc.decode(slot_llrs, rv=0, max_iter=SCFDE_BP_MAX_ITER)
         raw, ok = _unpack_and_check_crc32(info)
-        if not ok or raw[:_SLOT.size] != _SLOT.pack(token, i, slots):
+        if not ok or raw[:_SLOT.size] != _SLOT.pack(token, i, len(lengths)):
             return None
         payload.extend(raw[_SLOT.size:])
     return bytes(payload)
