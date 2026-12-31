@@ -29,6 +29,8 @@ from hf_ai_modem.arq.detector import DetectedBurst, StreamingPreambleDetector
 from hf_ai_modem.arq.frames import (
     CONTROL_BLOCKS,
     CONTROL_PROFILE,
+    FAST_CONTROL_BLOCKS,
+    FAST_CONTROL_PROFILE,
     DATA_FLAG_EOF,
     DATA_FLAG_L4_COMPRESSED,
     DATA_FLAG_MULTI_SF,
@@ -46,6 +48,7 @@ from hf_ai_modem.constants import (
     MCS_TABLE,
     PASSBAND_CENTER_HZ,
     SCFDE_PROFILES,
+    SCFDEProfile,
     X6100_TURNAROUND_S,
 )
 from hf_ai_modem.io.audio_dsp import (
@@ -87,11 +90,22 @@ BW_TO_MAX_MCS: dict[int, int] = {
 #   bits 0..2: requested burst_subframes (1..5)
 #   bit 3:     use_l4 requested
 _CON_FLAG_L4 = 0x08
+# Reserved bit ignored by v0.2 peers. A short CON_ACK confirms both ends.
+_CON_FLAG_FAST = 0x10
+_NACK_FLAG_POLL_REPLY = 0x80  # low two bits carry the next redundancy version
 
 
-def _encode_con_flags(burst_subframes: int, use_l4: bool) -> int:
+def _burst_seconds(profile: SCFDEProfile, n_blocks: int) -> float:
+    """Length on air, excluding detector-only guard samples and relay time."""
+    lead_and_tail = 24 if profile.sps >= 20 else 48
+    symbols = (lead_and_tail + profile.preamble_cp_len + 2 * profile.preamble_half_len
+               + n_blocks * profile.block_syms + profile.uw_syms + profile.rrc_span_syms)
+    return symbols / profile.fs_sym
+
+
+def _encode_con_flags(burst_subframes: int, use_l4: bool, fast: bool = False) -> int:
     bsf = max(1, min(5, int(burst_subframes)))
-    return (bsf & 0x07) | (_CON_FLAG_L4 if use_l4 else 0)
+    return (bsf & 0x07) | (_CON_FLAG_L4 if use_l4 else 0) | (_CON_FLAG_FAST if fast else 0)
 
 
 def _decode_con_flags(flags: int) -> tuple[int, bool]:
@@ -179,6 +193,7 @@ class DaemonConfig:
     read_chunk_ms: float = 40.0            # Audio RX polling block duration
     simulated_turnaround: bool = True      # Count turnaround_s in simulated air_time_s
     realtime_pacing: bool = True           # Sleep tx_lead/tx_tail in wall time (False for fast loopback)
+    fast_control: bool = False             # Opt-in capability, not a forced rate
 
 
 @dataclass
@@ -201,6 +216,11 @@ class SessionMetrics:
     air_tx_s: float = 0.0
     air_rx_s: float = 0.0
     air_turnaround_s: float = 0.0
+    air_tx_data_s: float = 0.0
+    air_rx_data_s: float = 0.0
+    fast_controls: int = 0
+    ack_polls: int = 0
+    disconnect_acked: bool = False
     mcs_history: list[int] = field(default_factory=list)
     snr_history_db: list[float] = field(default_factory=list)
 
@@ -265,6 +285,9 @@ class FireballDaemon:
         self._next_sid: int = 1
         self._max_mcs: int = self._cap_mcs_for_bw(self.cfg.max_bw_hz)
         self._session_max_mcs: int = self._max_mcs
+        self._fast_session = False
+        self._last_complete_ack: ControlFrame | None = None
+        self._poll_retries = 0
         self._session_burst_sf: int = max(1, min(5, int(self.cfg.burst_subframes)))
         self._session_use_l4: bool = bool(self.cfg.use_l4 and self.l4_codec is not None)
         self._tx_mcs: int = 0
@@ -313,6 +336,7 @@ class FireballDaemon:
         self._connected_ev = threading.Event()
         self._disconnected_ev = threading.Event()
         self._disconnected_ev.set()
+        self._tx_incomplete = False
         self._tx_drained_ev = threading.Event()
         self._tx_drained_ev.set()
         self._pong_ev = threading.Event()
@@ -395,6 +419,9 @@ class FireballDaemon:
                 "max_bw_hz": self.cfg.max_bw_hz,
                 "burst_subframes": self._session_burst_sf,
                 "use_l4": self._session_use_l4,
+                "fast_control": self._fast_session,
+                "fast_controls": self.metrics.fast_controls,
+                "ack_polls": self.metrics.ack_polls,
                 "tx_buffer_bytes": queued,
                 "tx_app_bytes": self.metrics.tx_app_bytes,
                 "tx_wire_bytes": self.metrics.tx_wire_bytes,
@@ -491,6 +518,7 @@ class FireballDaemon:
                 use_l4=bool(self.cfg.use_l4 and self.l4_codec is not None),
                 session_max_mcs=self._max_mcs,
             )
+            self._detector.set_fast_control(self.cfg.fast_control and self.cfg.max_bw_hz >= 2400)
             self._set_state_locked(ARQState.CALLING)
             self._tx_con_retries = 0
             self._tx_wait_deadline = 0.0  # send CON_REQ immediately
@@ -573,7 +601,13 @@ class FireballDaemon:
 
     def wait_tx_drained(self, timeout_s: float = 60.0) -> bool:
         """Block until all queued outbound payloads have been ACKed by the peer."""
-        return self._tx_drained_ev.wait(timeout=timeout_s)
+        if not self._tx_drained_ev.wait(timeout=timeout_s):
+            return False
+        with self._lock:
+            return (
+                not self._has_outbound_data_locked() and not self._tx_window
+                and not self._tx_incomplete
+            )
 
     def recv_data(self, timeout_s: float = 1.0) -> bytes | None:
         """Pop the next CRC-verified application message received from the peer."""
@@ -621,6 +655,7 @@ class FireballDaemon:
         self._cur_msg_off = 0
         self._cur_msg_app_len = 0
         self._next_tx_seq = 0
+        self._tx_incomplete = False
         self._tx_window.clear()
         self._awaiting_ack = False
         self._tx_window_round = 0
@@ -635,14 +670,23 @@ class FireballDaemon:
         self._rx_reasm_l4 = False
         self.metrics = SessionMetrics()
         self._detector.set_expected_data(None, None)
+        self._fast_session = False
+        self._last_complete_ack = None
+        self._poll_retries = 0
+        self._detector.set_fast_control(False)
 
     def _enter_idle_locked(self) -> None:
         if self.metrics.session_start_mono > 0.0 and self.metrics.disconnected_mono == 0.0:
             self.metrics.disconnected_mono = time.monotonic()
+        self._tx_incomplete = bool(self._tx_window or self._has_outbound_data_locked())
         self._peer_call = ""
         self._awaiting_ack = False
         self._tx_window.clear()
         self._detector.set_expected_data(None, None)
+        self._fast_session = False
+        self._last_complete_ack = None
+        self._poll_retries = 0
+        self._detector.set_fast_control(False)
         self._set_state_locked(ARQState.IDLE)
 
     def _configure_rx_detector_locked(self, mcs_id: int, n_subframes: int) -> None:
@@ -746,11 +790,23 @@ class FireballDaemon:
                 self.metrics.tx_control_bursts += 1
             else:
                 self.metrics.tx_data_bursts += 1
+                self.metrics.air_tx_data_s += burst_s
         return burst_s
 
-    def _transmit_control(self, frame: ControlFrame) -> float:
-        iq = encode_control_burst(frame)
-        return self._transmit_iq(iq, is_control=True)
+    def _transmit_control(self, frame: ControlFrame, *, robust: bool = False) -> float:
+        ft = frame.frame_type
+        with self._lock:
+            fast = not robust and self._fast_session and self._last_snr_db >= 0.0 and (
+                ft is ControlFrameType.CON_ACK
+                or (ft is ControlFrameType.ACK and frame.next_mcs >= 3)
+                or (ft is ControlFrameType.DISC_REQ and self._tx_disc_retries == 1)
+                or (ft is ControlFrameType.DISC_ACK and bool(frame.flags & _CON_FLAG_FAST))
+            )
+        elapsed = self._transmit_iq(encode_control_burst(frame, fast=fast), is_control=True)
+        if fast and elapsed:
+            with self._lock:
+                self.metrics.fast_controls += 1
+        return elapsed
 
     def _maybe_send_cwid(self, *, force: bool = False) -> None:
         if not self.cfg.enable_cwid or self._stop_ev.is_set():
@@ -914,24 +970,35 @@ class FireballDaemon:
 
     def _handle_detected_burst(self, burst: DetectedBurst) -> None:
         if burst.is_control:
-            frame, diag = decode_control_burst(burst.iq, known_noise_var=None, osd_order=2)
+            fast = burst.profile_name == FAST_CONTROL_PROFILE.name
+            profile = FAST_CONTROL_PROFILE if fast else CONTROL_PROFILE
+            frame, diag = decode_control_burst(burst.iq, known_noise_var=None, osd_order=2, fast=fast)
             if frame is None:
                 return
-            snr_db = estimate_snr_2500_from_diag(diag, CONTROL_PROFILE) if diag is not None else 0.0
+            snr_db = estimate_snr_2500_from_diag(diag, profile) if diag is not None else 0.0
             with self._lock:
+                if fast and not (self._fast_session or (
+                    self._state is ARQState.CALLING and frame.frame_type is ControlFrameType.CON_ACK
+                    and self.cfg.fast_control and self.cfg.max_bw_hz >= 2400
+                )):
+                    return
                 self.metrics.rx_control_bursts += 1
-                ctrl_s = CONTROL_PROFILE.subframe_duration_s * (
-                    CONTROL_BLOCKS / float(CONTROL_PROFILE.blocks_per_subframe)
-                )
-                self.metrics.air_rx_s += ctrl_s
+                self.metrics.fast_controls += int(fast)
+                blocks = FAST_CONTROL_BLOCKS if fast else CONTROL_BLOCKS
+                self.metrics.air_rx_s += _burst_seconds(profile, blocks)
                 if self.cfg.simulated_turnaround:
                     self.metrics.air_turnaround_s += 0.5 * self.cfg.turnaround_s
-                self._update_snr_ema_locked(snr_db)
-            self._handle_control_frame(frame, snr_db)
+                # Short control preambles have a different measurement error
+                # distribution. Keep them out of the data-rate estimator.
+                if not fast:
+                    self._update_snr_ema_locked(snr_db)
+                elif frame.csi is not None:
+                    self._last_snr_db = frame.csi.snr_2500_db
+            self._handle_control_frame(frame, snr_db, fast=fast)
         else:
             self._handle_data_burst(burst)
 
-    def _handle_control_frame(self, frame: ControlFrame, snr_db: float) -> None:
+    def _handle_control_frame(self, frame: ControlFrame, snr_db: float, *, fast: bool = False) -> None:
         ft = frame.frame_type
         my_call = self.cfg.callsign
 
@@ -976,9 +1043,21 @@ class FireballDaemon:
                             use_l4=bool(req_l4 and self.cfg.use_l4 and self.l4_codec is not None),
                             session_max_mcs=min(self._max_mcs, max(0, int(frame.cap_mcs))),
                         )
+                        # A session reset drops the initiating request counted by
+                        # the detector. Restore it so both directions agree.
+                        self.metrics.rx_control_bursts = 1
+                        self.metrics.air_rx_s = _burst_seconds(CONTROL_PROFILE, CONTROL_BLOCKS)
+                        if self.cfg.simulated_turnaround:
+                            self.metrics.air_turnaround_s = .5 * self.cfg.turnaround_s
+                        self._last_snr_db = snr_db
                         self.metrics.session_start_mono = time.monotonic()
                         self.metrics.connected_mono = self.metrics.session_start_mono
                     init_mcs = self._choose_next_mcs(snr_db, current_mcs=0)
+                    self._fast_session = bool(
+                        self.cfg.fast_control and self.cfg.max_bw_hz >= 2400
+                        and frame.flags & _CON_FLAG_FAST and init_mcs >= 3 and snr_db >= 0.0
+                    )
+                    self._detector.set_fast_control(self._fast_session)
                     self._tx_mcs = init_mcs
                     self._rx_mcs = init_mcs
                     self._reset_rx_harq_window_locked(init_mcs, self._session_burst_sf)
@@ -1009,6 +1088,8 @@ class FireballDaemon:
                     and frame.src_call == self._peer_call
                     and frame.session_id == self._session_id
                 ):
+                    self._fast_session = fast
+                    self._detector.set_fast_control(fast)
                     rec_mcs = frame.csi.recommended_mcs if frame.csi is not None else 0
                     init_mcs = max(0, min(self._session_max_mcs, rec_mcs))
                     if self.cfg.fixed_mcs is not None:
@@ -1022,8 +1103,35 @@ class FireballDaemon:
                         "CONNECTED",
                         peer=self._peer_call,
                         mcs=init_mcs,
-                        snr_db=round(snr_db, 1),
+                        snr_db=round(self._last_snr_db, 1),
                     )
+            return
+
+        if ft is ControlFrameType.ACK_POLL:
+            # A timeout need not mean data loss. Query the last committed
+            # window over the robust channel before sending more parity.
+            with self._lock:
+                if (not self._fast_session or self._state is not ARQState.CONNECTED
+                        or frame.session_id != self._session_id or frame.src_call != self._peer_call):
+                    return
+                last = self._last_complete_ack
+                if last is not None and frame.seq == last.seq:
+                    reply = last
+                elif frame.seq == (self._rx_last_delivered_seq + self._session_burst_sf) & 0xFFFF:
+                    # Missing burst or a lost partial NACK. Tell the sender
+                    # precisely which RV we expect for the pending slots.
+                    pending = [i for i, ok in enumerate(self._rx_acked) if not ok]
+                    if not pending:
+                        return
+                    reply = ControlFrame(
+                        frame_type=ControlFrameType.NACK, session_id=self._session_id,
+                        src_call=my_call, seq=frame.seq, next_mcs=self._rx_mcs,
+                        ack_bitmap=sum(1 << i for i, ok in enumerate(self._rx_acked) if ok),
+                        rx_window=self._session_burst_sf, flags=_NACK_FLAG_POLL_REPLY | (self._rx_rvs[pending[0]] % 4),
+                    )
+                else:
+                    return
+            self._transmit_control(reply, robust=True)
             return
 
         if ft in (ControlFrameType.ACK, ControlFrameType.NACK):
@@ -1033,8 +1141,16 @@ class FireballDaemon:
                     or frame.session_id != self._session_id
                     or not self._awaiting_ack
                     or not self._tx_window
+                    or frame.src_call != self._peer_call
+                    or (self._fast_session and frame.seq != self._tx_window[-1].seq)
                 ):
                     return
+                if (self._fast_session and self._poll_retries and ft is ControlFrameType.NACK
+                        and frame.flags & _NACK_FLAG_POLL_REPLY):
+                    for slot in self._tx_window:
+                        if not slot.acked:
+                            slot.rv = frame.flags & 3
+                    self._tx_window_round = 0
                 bm = frame.ack_bitmap
                 for idx, slot in enumerate(self._tx_window):
                     if not slot.acked and ((bm >> idx) & 1):
@@ -1044,6 +1160,7 @@ class FireballDaemon:
                 all_acked = all(slot.acked for slot in self._tx_window)
                 self._awaiting_ack = False
                 if all_acked:
+                    self._poll_retries = 0
                     # Adopt receiver's CSI-recommended MCS for the next fresh window
                     next_m = max(0, min(self._session_max_mcs, int(frame.next_mcs)))
                     if self.cfg.fixed_mcs is not None:
@@ -1070,11 +1187,17 @@ class FireballDaemon:
         if ft is ControlFrameType.DISC_REQ:
             if frame.dst_call != my_call:
                 return
+            with self._lock:
+                if self._state is not ARQState.IDLE and (
+                    frame.src_call != self._peer_call or frame.session_id != self._session_id
+                ):
+                    return
             disc_ack = ControlFrame(
                 frame_type=ControlFrameType.DISC_ACK,
                 session_id=frame.session_id,
                 src_call=my_call,
                 dst_call=frame.src_call,
+                flags=_CON_FLAG_FAST if fast else 0,
             )
             self._transmit_control(disc_ack)
             self._maybe_send_cwid(force=True)
@@ -1086,7 +1209,9 @@ class FireballDaemon:
 
         if ft is ControlFrameType.DISC_ACK:
             with self._lock:
-                if self._state is ARQState.DISCONNECTING and frame.session_id == self._session_id:
+                if (self._state is ARQState.DISCONNECTING and frame.session_id == self._session_id
+                        and frame.src_call == self._peer_call and frame.dst_call == my_call):
+                    self.metrics.disconnect_acked = True
                     peer = self._peer_call
                 else:
                     return
@@ -1143,7 +1268,9 @@ class FireballDaemon:
 
         with self._lock:
             self.metrics.rx_data_bursts += 1
-            self.metrics.air_rx_s += prof.subframe_duration_s * p_cnt
+            data_s = _burst_seconds(prof, total_blocks)
+            self.metrics.air_rx_s += data_s
+            self.metrics.air_rx_data_s += data_s
             if self.cfg.simulated_turnaround:
                 self.metrics.air_turnaround_s += 0.5 * self.cfg.turnaround_s
             self._update_snr_ema_locked(snr_db)
@@ -1200,7 +1327,8 @@ class FireballDaemon:
                 frame_type=ControlFrameType.ACK if all_ok else ControlFrameType.NACK,
                 session_id=self._session_id,
                 src_call=self.cfg.callsign,
-                seq=max(0, self._rx_last_delivered_seq) & 0xFFFF,
+                seq=(self._rx_last_delivered_seq + self._session_burst_sf
+                     if self._fast_session and not all_ok else max(0, self._rx_last_delivered_seq)) & 0xFFFF,
                 ack_bitmap=ack_bitmap,
                 next_mcs=next_mcs,
                 csi=csi,
@@ -1208,6 +1336,7 @@ class FireballDaemon:
             )
 
             if all_ok:
+                self._last_complete_ack = reply_frame
                 self._rx_mcs = next_mcs
                 self._reset_rx_harq_window_locked(next_mcs, self._session_burst_sf)
             else:
@@ -1285,7 +1414,10 @@ class FireballDaemon:
                             src_call=self.cfg.callsign,
                             dst_call=self._peer_call,
                             cap_mcs=self._max_mcs,
-                            flags=_encode_con_flags(self._session_burst_sf, self._session_use_l4),
+                            flags=_encode_con_flags(
+                                self._session_burst_sf, self._session_use_l4,
+                                self.cfg.fast_control and self.cfg.max_bw_hz >= 2400 and self._tx_con_retries == 1,
+                            ),
                         )
                         self._tx_wait_deadline = now + self.cfg.connect_timeout_s
                         action = ("TX_CTRL", frame)
@@ -1310,13 +1442,26 @@ class FireballDaemon:
             elif st is ARQState.CONNECTED:
                 if self._awaiting_ack:
                     if now >= self._tx_wait_deadline:
-                        # ACK timed out -> retransmit pending subframes
-                        if self._tx_window_round >= self.cfg.max_data_rvs:
-                            for slot in self._tx_window:
-                                if not slot.acked:
-                                    slot.rv = 0
-                            self._tx_window_round = 0
-                        action = ("TX_DATA", None)
+                        if self._fast_session and self._tx_window:
+                            if self._poll_retries >= self.cfg.max_data_rvs:
+                                self._enter_idle_locked()
+                                action = ("POLL_TIMEOUT", None)
+                            else:
+                                self._poll_retries += 1
+                                self.metrics.ack_polls += 1
+                                self._tx_wait_deadline = now + self.cfg.ack_timeout_s
+                                action = ("TX_CTRL", ControlFrame(
+                                    frame_type=ControlFrameType.ACK_POLL, session_id=self._session_id,
+                                    src_call=self.cfg.callsign, seq=self._tx_window[-1].seq,
+                                ))
+                        else:
+                            # v0.2 peer: use original timeout behavior.
+                            if self._tx_window_round >= self.cfg.max_data_rvs:
+                                for slot in self._tx_window:
+                                    if not slot.acked:
+                                        slot.rv = 0
+                                self._tx_window_round = 0
+                            action = ("TX_DATA", None)
                 else:
                     if self._tx_window and any(not s.acked for s in self._tx_window):
                         action = ("TX_DATA", None)
@@ -1336,5 +1481,7 @@ class FireballDaemon:
         elif kind == "DISC_FORCE":
             self._maybe_send_cwid(force=True)
             self._emit("DISCONNECTED", peer=arg)
+        elif kind == "POLL_TIMEOUT":
+            self._emit("ACK_TIMEOUT")
         elif kind == "EVENT_TIMEOUT":
             self._emit("CONNECT_FAILED")

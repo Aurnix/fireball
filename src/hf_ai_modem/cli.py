@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
+import json
+import math
 from pathlib import Path
 import signal
 import sys
@@ -175,6 +178,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         center_hz=args.center_hz,
         tx_gain=args.tx_gain,
         burst_subframes=args.burst,
+        fast_control=args.fast_control,
         use_l4=not args.no_l4,
         use_neural_rx=args.neural_rx,
         enable_cwid=args.cwid,
@@ -227,20 +231,37 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_loopback(args: argparse.Namespace) -> int:
-    l4 = None if args.no_l4 else load_default_l4_codec()
+def _loopback_payload(args: argparse.Namespace) -> bytes:
     if args.payload_file:
-        payload = Path(args.payload_file).read_bytes()
-    else:
-        base = (
-            b"From: K6PGV@winlink.org\nTo: N6DIV@winlink.org\nSubject: Fireball Live Loopback Report\n\n"
-            b"Operating portable on 40 meters from Pacific Grove with Xiegu X6100 at 5 watts internal battery. "
-            b"Marine layer clearing, visibility 25 feet at Breakwater Cove, light northwest breeze 8 knots. "
-            b"Testing Fireball v0.2 connected-mode ARQ daemon over 48 kHz passband audio with pure-integer "
-            b"HF-RWKV-INT8 L4 semantic compression, LMMSE UW smoothing, and selective IR-HARQ.\n"
-        )
-        reps = max(1, (args.payload_bytes + len(base) - 1) // len(base))
-        payload = (base * reps)[: args.payload_bytes]
+        return Path(args.payload_file).read_bytes()
+    if args.payload_bytes <= 0:
+        raise ValueError("Payload size must be positive")
+    base = (
+        b"From: K6PGV@winlink.org\nTo: N6DIV@winlink.org\nSubject: Fireball Live Loopback Report\n\n"
+        b"Operating portable on 40 meters from Pacific Grove with Xiegu X6100 at 5 watts internal battery. "
+        b"Marine layer clearing, visibility 25 feet at Breakwater Cove, light northwest breeze 8 knots. "
+        b"Testing Fireball v0.2 connected-mode ARQ daemon over 48 kHz passband audio with pure-integer "
+        b"HF-RWKV-INT8 L4 semantic compression, LMMSE UW smoothing, and selective IR-HARQ.\n"
+    )
+    reps = (args.payload_bytes + len(base) - 1) // len(base)
+    return (base * reps)[: args.payload_bytes]
+
+
+def run_loopback(args: argparse.Namespace, payload: bytes) -> dict:
+    """Measure one in-memory passband session. Only verified sessions produce metrics."""
+    return run_session(args, [payload])
+
+
+def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
+    """Send a queue of distinct messages in order, retaining each message boundary."""
+    if not messages or not all(messages):
+        raise ValueError("Cannot transfer an empty payload")
+    app_bytes = sum(map(len, messages))
+    if not all(map(math.isfinite, (args.snr, args.cfo, args.sfo))):
+        raise ValueError("Channel parameters must be finite")
+    l4 = None if args.no_l4 else load_default_l4_codec()
+    if not args.no_l4 and l4 is None:
+        print("[fireball] L4 weights unavailable. Sending raw bytes.", file=sys.stderr)
 
     hf_prof = None if args.channel == "awgn" else args.channel
     hub = make_passband_channel_hub(
@@ -253,62 +274,98 @@ def _cmd_loopback(args: argparse.Namespace) -> int:
         realtime=False,
     )
 
-    cfg_a = DaemonConfig(
-        callsign=args.call_a,
+    settings = dict(
         max_bw_hz=args.bw,
         burst_subframes=args.burst,
-        use_l4=not args.no_l4,
+        fast_control=args.fast_control,
+        use_l4=l4 is not None,
         fixed_mcs=args.fixed_mcs,
         realtime_pacing=False,
         connect_timeout_s=4.0,
         ack_timeout_s=8.0,
         disc_timeout_s=4.0,
     )
-    cfg_b = DaemonConfig(
-        callsign=args.call_b,
-        max_bw_hz=args.bw,
-        burst_subframes=args.burst,
-        use_l4=not args.no_l4,
-        fixed_mcs=args.fixed_mcs,
-        realtime_pacing=False,
-        connect_timeout_s=4.0,
-        ack_timeout_s=8.0,
-        disc_timeout_s=4.0,
-    )
+    cfg_a = DaemonConfig(callsign=args.call_a, **settings)
+    cfg_b = DaemonConfig(callsign=args.call_b, **settings)
 
     with (
         FireballDaemon(hub.station_a, NullPTTController(), cfg_a, l4_codec=l4) as st_a,
         FireballDaemon(hub.station_b, NullPTTController(), cfg_b, l4_codec=l4) as st_b,
     ):
-        if not st_a.connect(cfg_b.callsign, wait=True, timeout_s=30.0):
-            print("ERROR: Connect handshake timed out", file=sys.stderr)
-            return 1
-        wire_n = st_a.send_data(payload)
+        # For packet trains, enqueue while CALLING so the first window can
+        # take as many messages as fit. Unbatched CLI transfers wait as before.
+        if not st_a.connect(cfg_b.callsign, wait=len(messages) == 1, timeout_s=30.0):
+            raise RuntimeError("Connect handshake timed out")
+        wire_n = sum(st_a.send_data(payload) for payload in messages)
         if not st_a.wait_tx_drained(timeout_s=120.0):
-            print("ERROR: Transfer timed out", file=sys.stderr)
-            return 1
-        rx = st_b.recv_data(timeout_s=60.0)
-        st_a.disconnect(wait=True, timeout_s=15.0)
-
-        ok = rx == payload
+            raise RuntimeError("Transfer timed out")
+        if not st_a.metrics.connected_mono:
+            raise RuntimeError("Connect handshake timed out")
+        received = all(st_b.recv_data(timeout_s=60.0) == payload for payload in messages)
+        if not st_a.disconnect(wait=True, timeout_s=15.0) or not st_a.metrics.disconnect_acked:
+            raise RuntimeError("Disconnect was not acknowledged")
+        if not received or st_b.recv_data(timeout_s=0.0) is not None:
+            raise RuntimeError("Received bytes differ from the transmitted payload")
         m = st_a.metrics
-        ratio = len(payload) / max(wire_n, 1)
-        print(
-            f"Loopback {'PASS' if ok else 'FAIL'} | {args.channel.upper()} SNR={args.snr:+.1f} dB "
-            f"(CFO={args.cfo:+.1f} Hz, SFO={args.sfo:+.0f} ppm)"
-        )
-        print(
-            f"  Payload: {len(payload)} B app -> {wire_n} B wire ({ratio:.2f}x L4) | "
-            f"MCS path: {m.mcs_history} | Bursts TX={m.tx_data_bursts} (ctrl={m.tx_control_bursts})"
-        )
-        print(
-            f"  Simulated on-air session time (incl. connect/ACK/disc/turnaround): {m.total_air_s:.2f} s"
-        )
-        print(
-            f"  Whole-session net: {m.tx_raw_air_bps:,.1f} bps RAW | "
-            f"{m.tx_effective_air_bps:,.1f} bps EFFECTIVE (L4)"
-        )
-        return 0 if ok else 1
+        if m.tx_app_bytes != app_bytes or m.tx_wire_bytes != wire_n:
+            raise RuntimeError("Incomplete byte accounting")
+        data_s = m.air_tx_data_s + m.air_rx_data_s
+        return {
+            "pass": True,
+            "channel": args.channel,
+            "snr_db": args.snr,
+            "bw_hz": args.bw,
+            "burst": args.burst,
+            "use_l4": l4 is not None,
+            "fast_control": args.fast_control,
+            "app_bytes": app_bytes,
+            "wire_bytes": wire_n,
+            "seconds": m.total_air_s,
+            "mcs": m.mcs_history,
+            "bursts": m.tx_data_bursts,
+            "controls": m.tx_control_bursts,
+            "raw_bps": m.tx_raw_air_bps,
+            "effective_bps": m.tx_effective_air_bps,
+            "data_s": data_s,
+            "control_s": m.air_tx_s + m.air_rx_s - data_s,
+            "turnaround_s": m.air_turnaround_s,
+            "fast_controls": m.fast_controls,
+            "ack_polls": m.ack_polls,
+            "disconnect_acked": m.disconnect_acked,
+            "rx_controls": m.rx_control_bursts,
+        }
+
+
+def _cmd_loopback(args: argparse.Namespace) -> int:
+    try:
+        result = run_loopback(args, _loopback_payload(args))
+    except (ValueError, RuntimeError, OSError, OverflowError) as exc:
+        if args.json:
+            print(json.dumps({"pass": False, "error": str(exc)}))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, allow_nan=False))
+        return 0
+    # Keep the four-line report compatible with existing Skywave imports.
+    ratio = result["app_bytes"] / result["wire_bytes"]
+    print(
+        f"Loopback PASS | {args.channel.upper()} SNR={args.snr:+.1f} dB "
+        f"(CFO={args.cfo:+.1f} Hz, SFO={args.sfo:+.0f} ppm)"
+    )
+    print(
+        f"  Payload: {result['app_bytes']} B app -> {result['wire_bytes']} B wire ({ratio:.2f}x L4) | "
+        f"MCS path: {result['mcs']} | Bursts TX={result['bursts']} (ctrl={result['controls']})"
+    )
+    print(
+        f"  Simulated on-air session time (incl. connect/ACK/disc/turnaround): {result['seconds']:.2f} s"
+    )
+    print(
+        f"  Whole-session net: {result['raw_bps']:,.1f} bps RAW | "
+        f"{result['effective_bps']:,.1f} bps EFFECTIVE (L4)"
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,6 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_d.add_argument("--tx-watchdog", type=float, default=20.0, help="Failsafe PTT max TX seconds")
     p_d.add_argument("--bw", type=int, default=2400, choices=(500, 1200, 2400, 2700), help="Max passband Hz")
     p_d.add_argument("--burst", type=int, default=5, choices=(1, 2, 3, 4, 5), help="Subframes per burst (1..5)")
+    p_d.add_argument("--fast-control", action="store_true", help="Offer fast control to compatible peers")
     p_d.add_argument("--fixed-mcs", type=int, default=None, help="Pin MCS ID (default adaptive)")
     p_d.add_argument("--no-l4", action="store_true", help="Disable L4 pure-integer semantic codec")
     p_d.add_argument("--neural-rx", action="store_true", help="Enable Phase 4 INT8 CNN RX")
@@ -347,6 +405,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--sfo", type=float, default=0.0, help="Sample clock offset ppm")
     p_l.add_argument("--bw", type=int, default=2400, choices=(500, 1200, 2400, 2700))
     p_l.add_argument("--burst", type=int, default=5, choices=(1, 2, 3, 4, 5))
+    p_l.add_argument("--fast-control", action="store_true", help="Enable fast control on both loopback peers")
+    p_l.add_argument("--json", action="store_true", help="Emit one JSON result with unrounded simulated airtime")
     p_l.add_argument("--fixed-mcs", type=int, default=None)
     p_l.add_argument("--payload-bytes", type=int, default=5120, help="Synthetic email payload size (B)")
     p_l.add_argument("--payload-file", default=None, help="Optional file to transfer")

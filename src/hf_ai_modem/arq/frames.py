@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
+from functools import lru_cache
 import struct
 
 import numpy as np
@@ -56,6 +57,26 @@ CONTROL_PROFILE: SCFDEProfile = SCFDE_PROFILES["scfde_500"]
 CONTROL_BLOCKS = 15
 CONTROL_N_TX_BITS = CONTROL_BLOCKS * CONTROL_PROFILE.data_syms  # 15 * 24 = 360 bits
 
+# The PN-Chu pair is length-specific. 56-symbol halves distinguish control
+# from 64-symbol data at the same baud rate, so a pending data capture never
+# swallows the next ACK (and data is not sent to the fast control decoder).
+FAST_CONTROL_BLOCKS = 4
+FAST_CONTROL_PROFILE = replace(
+    SCFDE_PROFILES["scfde_2400"],
+    name="scfde_2400_control",
+    preamble_half_len=56,
+    blocks_per_subframe=FAST_CONTROL_BLOCKS,
+)
+FAST_CONTROL_N_TX_BITS = FAST_CONTROL_BLOCKS * FAST_CONTROL_PROFILE.data_syms  # 4 * 84 = 336
+
+
+def resolve_arq_profile(profile: SCFDEProfile | str) -> SCFDEProfile:
+    """Resolve a detected profile without registering fast control as a data MCS."""
+    if profile == FAST_CONTROL_PROFILE.name:
+        return FAST_CONTROL_PROFILE
+    return resolve_scfde_profile(profile)
+
+
 # Data subframe header: [session_id:1][seq:2 uint16][flags:1]
 DATA_HDR_SIZE = 4
 DATA_FLAG_EOF = 0x01
@@ -65,17 +86,13 @@ DATA_FLAG_RESYNC = 0x08
 
 _STRUCT_ADDR = struct.Struct("!BB6s6sbB")       # CON_REQ, DISC_REQ, DISC_ACK, PING, PONG (16 B)
 _STRUCT_CON_ACK = struct.Struct("!BB6s6s2s")    # CON_ACK (16 B)
-_STRUCT_ACK = struct.Struct("!BBHBb2sBB6s")     # ACK, NACK (16 B)
-
-_CONTROL_LDPC_CACHE: NRBG2LDPC | None = None
+_STRUCT_ACK = struct.Struct("!BBHBb2sBB6s")     # ACK, NACK, ACK_POLL (16 B)
 
 
-def _get_control_ldpc() -> NRBG2LDPC:
-    """Return cached NRBG2LDPC(144, 360) instance so OSD generator matrix is built once."""
-    global _CONTROL_LDPC_CACHE
-    if _CONTROL_LDPC_CACHE is None:
-        _CONTROL_LDPC_CACHE = NRBG2LDPC(CONTROL_K_BITS, CONTROL_N_TX_BITS)
-    return _CONTROL_LDPC_CACHE
+@lru_cache(maxsize=2)
+def _get_control_ldpc(fast: bool) -> NRBG2LDPC:
+    """Reuse one OSD generator per transmitted codeword length."""
+    return NRBG2LDPC(CONTROL_K_BITS, FAST_CONTROL_N_TX_BITS if fast else CONTROL_N_TX_BITS)
 
 
 def pack_callsign(call: str) -> bytes:
@@ -116,6 +133,7 @@ class ControlFrameType(IntEnum):
     DISC_ACK = 6
     PING = 7
     PONG = 8
+    ACK_POLL = 9
 
 
 _ADDR_FRAME_TYPES = frozenset(
@@ -127,12 +145,12 @@ _ADDR_FRAME_TYPES = frozenset(
         ControlFrameType.PONG,
     }
 )
-_ACK_FRAME_TYPES = frozenset({ControlFrameType.ACK, ControlFrameType.NACK})
+_ACK_FRAME_TYPES = frozenset({ControlFrameType.ACK, ControlFrameType.NACK, ControlFrameType.ACK_POLL})
 
 
 @dataclass(frozen=True)
 class ControlFrame:
-    """Exact 16-byte ARQ control frame payload carried on 500 Hz pi/2-BPSK control bursts."""
+    """Exact 16-byte ARQ control frame carried by either control waveform."""
 
     frame_type: ControlFrameType
     session_id: int
@@ -233,14 +251,15 @@ def _check_control_crc_and_frame(info_bits: np.ndarray) -> bool:
     return True
 
 
-def encode_control_burst(frame: ControlFrame) -> np.ndarray:
-    """Encode a ControlFrame into a 9600 Hz complex64 scfde_500 pi/2-BPSK burst."""
+def encode_control_burst(frame: ControlFrame, *, fast: bool = False) -> np.ndarray:
+    """Encode 9600 Hz complex IQ. Robust 500 Hz remains the default."""
     payload = frame.pack()
     crc = crc16_ccitt(payload)
     info_bits = unpack_bits_msb(payload + struct.pack("!H", crc), CONTROL_K_BITS)
-    coded = _get_control_ldpc().encode(info_bits, rv=0)
+    coded = _get_control_ldpc(fast).encode(info_bits, rv=0)
     coded_tx = interleave_bits(coded)
-    iq, _ = sc_fde_tx_burst(coded_tx, "pi/2-bpsk", profile=CONTROL_PROFILE)
+    profile = FAST_CONTROL_PROFILE if fast else CONTROL_PROFILE
+    iq, _ = sc_fde_tx_burst(coded_tx, "pi/2-bpsk", profile=profile)
     return iq.astype(np.complex64, copy=False)
 
 
@@ -458,18 +477,19 @@ def decode_control_burst(
     *,
     known_noise_var: float | None = None,
     osd_order: int = 2,
+    fast: bool = False,
 ) -> tuple[ControlFrame | None, RXDiagnostics | None]:
-    """Blindly demodulate and LDPC+OSD+CRC-16 decode a 500 Hz control burst."""
-    ldpc = _get_control_ldpc()
+    """Decode the indicated control waveform with blind sync and LDPC+OSD+CRC-16."""
+    ldpc = _get_control_ldpc(fast)
     diag: RXDiagnostics | None = None
 
     try:
         llrs_tx, diag = rx_demod_scfde_burst(
             rx_iq,
             "pi/2-bpsk",
-            n_blocks=CONTROL_BLOCKS,
-            n_coded_bits=CONTROL_N_TX_BITS,
-            profile=CONTROL_PROFILE,
+            n_blocks=FAST_CONTROL_BLOCKS if fast else CONTROL_BLOCKS,
+            n_coded_bits=ldpc.n_tx,
+            profile=FAST_CONTROL_PROFILE if fast else CONTROL_PROFILE,
             known_noise_var=known_noise_var,
         )
         rx_llrs = deinterleave_llrs(llrs_tx)
@@ -485,6 +505,10 @@ def decode_control_burst(
             return ControlFrame.unpack(body), diag
     except ValueError:
         return None, None
+
+    if fast:
+        # The deep-SNR rescue below only applies to the narrowband 16-UW waveform.
+        return None, diag
 
     # Fallback: wide coherent PN-Chu sync + static-channel 16-UW average (rescues -10 dB AWGN outliers)
     fb = _coherent_control_sync_and_demod(rx_iq, known_noise_var=known_noise_var)
@@ -549,7 +573,7 @@ def unpack_data_subframe(raw: bytes) -> tuple[int, int, int, bytes]:
 
 def estimate_snr_2500_from_diag(diag: RXDiagnostics, profile: SCFDEProfile | str) -> float:
     """Convert RXDiagnostics.est_eff_noise_var and profile occupied BW to SNR_2500 (dB)."""
-    prof = resolve_scfde_profile(profile)
+    prof = resolve_arq_profile(profile)
     eff_nv = max(float(diag.est_eff_noise_var), 1e-6)
     snr_db = 10.0 * np.log10((prof.occupied_bw_hz / SNR_REF_BW_HZ) / eff_nv)
     return float(max(-30.0, min(31.5, snr_db)))

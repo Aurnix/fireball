@@ -7,7 +7,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.signal import lfilter
 
-from hf_ai_modem.arq.frames import CONTROL_BLOCKS, CONTROL_PROFILE
+from hf_ai_modem.arq.frames import (
+    CONTROL_BLOCKS,
+    CONTROL_PROFILE,
+    FAST_CONTROL_BLOCKS,
+    FAST_CONTROL_PROFILE,
+    resolve_arq_profile,
+)
 from hf_ai_modem.constants import BASEBAND_FS_HZ, SCFDEProfile
 from hf_ai_modem.l2_phy.classical_rx import _notch_cw_for_sync
 from hf_ai_modem.l2_phy.sc_fde_tx import (
@@ -31,19 +37,19 @@ class DetectedBurst:
 
 def pre_guard_samples(profile: SCFDEProfile | str) -> int:
     """Pre-preamble quiet guard included before the PN-Chu start (feeds quiet-lead PSD)."""
-    prof = resolve_scfde_profile(profile)
+    prof = resolve_arq_profile(profile)
     return (prof.preamble_cp_len + 40) * prof.sps
 
 
 def post_guard_samples(profile: SCFDEProfile | str) -> int:
     """Post-burst guard after closing UW (covers RRC tail + SFO drift margin)."""
-    prof = resolve_scfde_profile(profile)
+    prof = resolve_arq_profile(profile)
     return (prof.rrc_span_syms + 16) * prof.sps
 
 
 def expected_burst_len(profile: SCFDEProfile | str, n_blocks: int) -> int:
     """Exact sample length emitted by StreamingPreambleDetector for (profile, n_blocks)."""
-    prof = resolve_scfde_profile(profile)
+    prof = resolve_arq_profile(profile)
     body_syms = 2 * prof.preamble_half_len + n_blocks * prof.block_syms + prof.uw_syms
     return pre_guard_samples(prof) + body_syms * prof.sps + post_guard_samples(prof)
 
@@ -149,56 +155,40 @@ class _ProfileWatcher:
         seg = _notch_cw_for_sync(
             seg_raw, fs_hz=self.fs_hz, inband_half_hz=self.inband_half
         ).astype(np.complex128)
-        t_seg = np.arange(len(seg), dtype=np.float64) / self.fs_hz
-
+        # For a given candidate timing the carrier phase at the first symbol
+        # multiplies the correlation by a unit phasor. Only relative phase
+        # matters for its magnitude, so apply the CFO to the reference once
+        # per alias, and correlate all sample phases in one batched product.
         max_k = max(2, int(np.ceil(self.max_cfo_hz / max(self.cfo_period, 1.0))))
-        best_rho2 = -1.0
-        best_off = 0
-        best_cfo = cfo_sc
-        best_rho_vec: np.ndarray | None = None
-
-        n_ref = len(self.ref_syms)
-        for k_alias in range(-max_k, max_k + 1):
-            cand_cfo = cfo_sc + k_alias * self.cfo_period
-            if abs(cand_cfo) > self.max_cfo_hz + self.cfo_period:
-                continue
-            derot = seg * np.exp(-1j * 2.0 * np.pi * cand_cfo * t_seg)
-            cand_rhos: list[np.ndarray] = []
-            cand_best_r2 = -1.0
-            cand_best_off = 0
-            for ph in range(self.sps):
-                sub = derot[ph :: self.sps]
-                if len(sub) < n_ref:
-                    continue
-                corr = np.correlate(sub, self.ref_syms, mode="valid")
-                pwr = (sub.real * sub.real + sub.imag * sub.imag)
-                cs = np.empty(len(pwr) + 1, dtype=np.float64)
-                cs[0] = 0.0
-                np.cumsum(pwr, out=cs[1:])
-                win_e = cs[n_ref:] - cs[:-n_ref]
-                rho2 = (corr.real * corr.real + corr.imag * corr.imag) / np.maximum(
-                    self.ref_energy * win_e, 1e-18
-                )
-                cand_rhos.append(rho2)
-                idx = int(np.argmax(rho2))
-                val = float(rho2[idx])
-                if val > cand_best_r2:
-                    cand_best_r2 = val
-                    cand_best_off = ph + idx * self.sps
-            if cand_best_r2 > best_rho2:
-                best_rho2 = cand_best_r2
-                best_off = cand_best_off
-                best_cfo = cand_cfo
-                best_rho_vec = np.concatenate(cand_rhos) if cand_rhos else None
-
-        if best_rho_vec is None or len(best_rho_vec) == 0:
+        cfos = cfo_sc + np.arange(-max_k, max_k + 1) * self.cfo_period
+        cfos = cfos[np.abs(cfos) <= self.max_cfo_hz + self.cfo_period]
+        if not cfos.size:
             return False, d_peak_global, cfo_sc, 0.0
+        n_ref = len(self.ref_syms)
+        t_ref = np.arange(n_ref) * (self.sps / self.fs_hz)
+        refs = np.exp(-2j * np.pi * cfos[:, None] * t_ref) * self.ref_syms.conj()
+        phases = seg.reshape(-1, self.sps)
+        windows = np.lib.stride_tricks.sliding_window_view(phases, n_ref, axis=0)
+        corr = windows @ refs.T  # [symbol offset, sample phase, CFO alias]
+        # Rotation preserves energy. A single prefix sum covers all aliases.
+        cs = np.zeros((len(phases) + 1, self.sps))
+        np.cumsum(phases.real**2 + phases.imag**2, axis=0, out=cs[1:])
+        win_e = cs[n_ref:] - cs[:-n_ref]
+        rho2 = (corr.real**2 + corr.imag**2) / np.maximum(
+            self.ref_energy * win_e[:, :, None], 1e-18
+        )
+        idx = int(np.argmax(rho2))
+        best_off, alias = divmod(idx, len(cfos))
+        best_cfo = float(cfos[alias])
+        best_rho2 = float(rho2.flat[idx])
+        if best_rho2 < self.rho2_thresh:
+            return False, d_peak_global, best_cfo, best_rho2
 
         # Check normalized coherent correlation AND peak-to-median ratio
-        rho_amp = np.sqrt(np.maximum(best_rho_vec, 0.0))
+        rho_amp = np.sqrt(rho2[:, :, alias])
         med = float(np.median(rho_amp))
         p2m = float(np.sqrt(max(best_rho2, 0.0))) / max(med, 1e-9)
-        if best_rho2 < self.rho2_thresh or p2m < self.p2m_thresh:
+        if p2m < self.p2m_thresh:
             return False, d_peak_global, best_cfo, best_rho2
 
         # Fine CFO polish (+/- 2.0 Hz in 0.5 Hz steps) + local timing polish (+/- sps)
@@ -283,7 +273,8 @@ class _ProfileWatcher:
                 self.cooldown_until = mf_idx + (
                     2 * self.half_len + self.n_blocks * self.profile.block_syms
                 ) * self.sps - self.pre_guard
-                self.scan_pos = max(scan_start + n_main, self.cooldown_until)
+                # Resume after this burst even if the chunk holds several short replies.
+                self.scan_pos = self.cooldown_until
                 cap = _PendingCapture(
                     start_idx=start_idx,
                     burst_len=self.burst_len,
@@ -312,7 +303,9 @@ class _ProfileWatcher:
         return max(0, ref_mf - self.mf_delay - self.pre_guard)
 
     def trim_mf(self) -> None:
-        keep_from = self.min_needed_mf()
+        # A pending capture's cooldown can extend beyond the current input.
+        # Never move the next chunk's time origin past the samples received.
+        keep_from = min(self.mf_base + len(self.mf_buf), self.min_needed_mf())
         drop = keep_from - self.mf_base
         if drop > 0:
             self.mf_buf = self.mf_buf[drop:].copy()
@@ -320,7 +313,7 @@ class _ProfileWatcher:
 
 
 class StreamingPreambleDetector:
-    """Streaming detector watching scfde_500 control bursts + optional active data profile.
+    """Watch 500 Hz control, optional fast control and the active data profile.
 
     Accepts arbitrary-sized 9600 Hz complex64 chunks via `feed()`, runs low-CPU Schmidl-Cox
     periodicity gating on the RRC-matched-filtered stream followed by coherent PN-Chu
@@ -355,9 +348,28 @@ class StreamingPreambleDetector:
             p2m_thresh=p2m_thresh,
         )
         self._data_watcher: _ProfileWatcher | None = None
+        self._fast_watcher: _ProfileWatcher | None = None
         self._raw_buf = np.zeros(0, dtype=np.complex64)
         self._raw_base = 0
         self._raw_end = 0
+
+    def set_fast_control(self, enabled: bool) -> None:
+        """Independently arm short 2.4 kHz replies without disturbing ongoing captures."""
+        if not enabled:
+            self._fast_watcher = None
+        elif self._fast_watcher is None:
+            watcher = _ProfileWatcher(
+                FAST_CONTROL_PROFILE,
+                FAST_CONTROL_BLOCKS,
+                is_control=True,
+                fs_hz=self.fs_hz,
+                max_cfo_hz=self.max_cfo_hz,
+                sc_thresh=self.sc_thresh_control,
+                rho2_thresh=self.rho2_thresh,
+                p2m_thresh=self.p2m_thresh,
+            )
+            watcher.mf_base = watcher.scan_pos = watcher.cooldown_until = self._raw_end
+            self._fast_watcher = watcher
 
     def set_expected_data(self, profile_name: str | None, n_blocks: int | None) -> None:
         """Configure optional secondary data profile/length watcher for connected sessions."""
@@ -393,14 +405,11 @@ class StreamingPreambleDetector:
         self._raw_buf = np.zeros(0, dtype=np.complex64)
         self._raw_base = 0
         self._raw_end = 0
-        self._ctrl_watcher.reset()
-        if self._data_watcher is not None:
-            self._data_watcher.reset()
+        for watcher in self._watchers():
+            watcher.reset()
 
     def _watchers(self) -> list[_ProfileWatcher]:
-        if self._data_watcher is not None:
-            return [self._ctrl_watcher, self._data_watcher]
-        return [self._ctrl_watcher]
+        return [w for w in (self._ctrl_watcher, self._fast_watcher, self._data_watcher) if w is not None]
 
     def _extract_burst(self, w: _ProfileWatcher) -> DetectedBurst | None:
         cap = w.pending
