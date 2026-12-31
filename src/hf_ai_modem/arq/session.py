@@ -194,6 +194,9 @@ class DaemonConfig:
     simulated_turnaround: bool = True      # Count turnaround_s in simulated air_time_s
     realtime_pacing: bool = True           # Sleep tx_lead/tx_tail in wall time (False for fast loopback)
     fast_control: bool = False             # Opt-in capability, not a forced rate
+    packet_mode: bool = False              # Dedicated raw packet station, separate from connected ARQ
+    packet_token_start: int | None = None  # Repeatable offline tests only
+    packet_retry_mcs: int | None = None    # Optional lower rate after a missed receipt
 
 
 @dataclass
@@ -221,6 +224,9 @@ class SessionMetrics:
     fast_controls: int = 0
     ack_polls: int = 0
     disconnect_acked: bool = False
+    packet_attempts: int = 0
+    packet_acked: bool = False
+    packet_duplicates: int = 0
     mcs_history: list[int] = field(default_factory=list)
     snr_history_db: list[float] = field(default_factory=list)
 
@@ -348,11 +354,23 @@ class FireballDaemon:
 
         # Metrics & thread lifecycle
         self.metrics = SessionMetrics()
+        self._packet = None
+        if self.cfg.packet_mode:
+            from .packet_link import PacketLink
+
+            if self.cfg.max_bw_hz != 2400 or self.cfg.use_l4:
+                raise ValueError("Direct packets require 2400 Hz and use_l4=False")
+            self._packet = PacketLink(self)
+            self._detector.set_fast_control(True)
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._rx_chunk_samples = max(
             160, int(round(self.audio.fs_audio * self.cfg.read_chunk_ms / 1000.0))
         )
+        # Process the header before its data preamble arrives in the same
+        # contiguous transmission, even with a large configured read block.
+        if self._packet:
+            self._rx_chunk_samples = min(self._rx_chunk_samples, int(self.audio.fs_audio * .04))
 
     @staticmethod
     def _cap_mcs_for_bw(bw_hz: int) -> int:
@@ -419,9 +437,13 @@ class FireballDaemon:
                 "max_bw_hz": self.cfg.max_bw_hz,
                 "burst_subframes": self._session_burst_sf,
                 "use_l4": self._session_use_l4,
-                "fast_control": self._fast_session,
+                "fast_control": self._fast_session or self._packet is not None,
                 "fast_controls": self.metrics.fast_controls,
                 "ack_polls": self.metrics.ack_polls,
+                "packet_mode": self._packet is not None,
+                "packet_attempts": self.metrics.packet_attempts,
+                "packet_acked": self.metrics.packet_acked,
+                "packet_duplicates": self.metrics.packet_duplicates,
                 "tx_buffer_bytes": queued,
                 "tx_app_bytes": self.metrics.tx_app_bytes,
                 "tx_wire_bytes": self.metrics.tx_wire_bytes,
@@ -453,6 +475,9 @@ class FireballDaemon:
 
     def stop(self) -> None:
         self._stop_ev.set()
+        with self._lock:
+            if self._packet:
+                self._packet.cancel()
         self._rx_decode_queue.put(None)
         try:
             self.ptt.set_ptt(False)
@@ -492,6 +517,8 @@ class FireballDaemon:
             self.cfg.callsign = callsign.strip().upper()
 
     def set_bandwidth(self, bw_hz: int) -> None:
+        if self._packet and bw_hz != 2400:
+            raise ValueError("Packet mode requires 2400 Hz")
         if bw_hz not in BW_TO_MAX_MCS:
             raise ValueError(f"Unsupported bandwidth {bw_hz} Hz; expected one of {sorted(BW_TO_MAX_MCS)}")
         with self._lock:
@@ -500,11 +527,15 @@ class FireballDaemon:
 
     def set_use_l4(self, enabled: bool) -> None:
         with self._lock:
+            if self._packet and enabled:
+                raise ValueError("Packet mode uses raw bytes")
             self.cfg.use_l4 = bool(enabled)
             self._session_use_l4 = bool(enabled and self.l4_codec is not None)
 
     def connect(self, peer_call: str, *, wait: bool = False, timeout_s: float = 30.0) -> bool:
         """Initiate an ARQ connection to `peer_call`."""
+        if self._packet:
+            raise RuntimeError("Use send_packet on a packet station")
         target = peer_call.strip().upper()
         with self._lock:
             if self._state is not ARQState.IDLE:
@@ -545,11 +576,14 @@ class FireballDaemon:
     def abort(self) -> None:
         """Immediately abort current session, clear TX buffers, and drop PTT."""
         with self._lock:
-            self._tx_msg_queue.clear()
-            self._cur_msg_wire = b""
-            self._cur_msg_off = 0
-            self._tx_window.clear()
-            self._enter_idle_locked()
+            if self._packet:
+                self._packet.cancel()
+            else:
+                self._tx_msg_queue.clear()
+                self._cur_msg_wire = b""
+                self._cur_msg_off = 0
+                self._tx_window.clear()
+                self._enter_idle_locked()
         try:
             self.ptt.set_ptt(False)
         except Exception:
@@ -557,6 +591,8 @@ class FireballDaemon:
 
     def ping(self, peer_call: str, *, wait: bool = False, timeout_s: float = 10.0) -> tuple[str, float] | None:
         """Send a single 500 Hz PING control burst to `peer_call`."""
+        if self._packet:
+            raise RuntimeError("PING requires connected mode capability")
         self._pong_ev.clear()
         self._last_pong = None
         frame = ControlFrame(
@@ -572,6 +608,12 @@ class FireballDaemon:
         if self._pong_ev.wait(timeout=timeout_s):
             return self._last_pong
         return None
+
+    def send_packet(self, peer_call: str, payload: bytes, *, mcs: int, attempts: int = 3) -> bool:
+        """Send one raw packet and wait for a matching receipt. False means unconfirmed."""
+        if self._packet is None:
+            raise RuntimeError("Set packet_mode=True on both stations")
+        return self._packet.send(peer_call, payload, mcs, attempts)
 
     def send_data(self, payload: bytes) -> int:
         """Queue an application payload for reliable ARQ delivery. Returns wire byte count."""
@@ -1390,10 +1432,16 @@ class FireballDaemon:
                     for burst in bursts:
                         if self._stop_ev.is_set():
                             break
-                        self._handle_detected_burst(burst)
+                        if self._packet:
+                            self._packet.receive(burst)
+                        else:
+                            self._handle_detected_burst(burst)
 
             # 2. Periodic TX / timer actions
-            self._step_tx_timers()
+            if self._packet:
+                self._packet.step()
+            else:
+                self._step_tx_timers()
 
     def _step_tx_timers(self) -> None:
         now = time.monotonic()

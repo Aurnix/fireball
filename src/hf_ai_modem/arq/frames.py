@@ -84,9 +84,10 @@ DATA_FLAG_L4_COMPRESSED = 0x02
 DATA_FLAG_MULTI_SF = 0x04
 DATA_FLAG_RESYNC = 0x08
 
-_STRUCT_ADDR = struct.Struct("!BB6s6sbB")       # CON_REQ, DISC_REQ, DISC_ACK, PING, PONG (16 B)
+_STRUCT_ADDR = struct.Struct("!BB6s6sbB")       # Addressed requests, DISC_ACK, PONG (16 B)
 _STRUCT_CON_ACK = struct.Struct("!BB6s6s2s")    # CON_ACK (16 B)
 _STRUCT_ACK = struct.Struct("!BBHBb2sBB6s")     # ACK, NACK, ACK_POLL (16 B)
+_STRUCT_PACKET_ACK = struct.Struct("!BBHI2x6s")  # type, session, token, CRC32, reserved, source
 
 
 @lru_cache(maxsize=2)
@@ -134,6 +135,8 @@ class ControlFrameType(IntEnum):
     PING = 7
     PONG = 8
     ACK_POLL = 9
+    PACKET_REQ = 10
+    PACKET_ACK = 11
 
 
 _ADDR_FRAME_TYPES = frozenset(
@@ -143,6 +146,7 @@ _ADDR_FRAME_TYPES = frozenset(
         ControlFrameType.DISC_ACK,
         ControlFrameType.PING,
         ControlFrameType.PONG,
+        ControlFrameType.PACKET_REQ,
     }
 )
 _ACK_FRAME_TYPES = frozenset({ControlFrameType.ACK, ControlFrameType.NACK, ControlFrameType.ACK_POLL})
@@ -163,6 +167,7 @@ class ControlFrame:
     next_mcs: int = 0
     csi: CSITelemetry | None = None
     rx_window: int = 0
+    receipt_crc: int = 0
 
     def pack(self) -> bytes:
         """Serialize frame to exactly 16 bytes."""
@@ -179,6 +184,10 @@ class ControlFrame:
             dst_b = pack_callsign(self.dst_call)
             csi = self.csi if self.csi is not None else CSITelemetry(0.0, 0.0, 0)
             return _STRUCT_CON_ACK.pack(int(ft), self.session_id, src_b, dst_b, csi.pack())
+        if ft is ControlFrameType.PACKET_ACK:
+            return _STRUCT_PACKET_ACK.pack(
+                int(ft), self.session_id, self.seq, self.receipt_crc, src_b
+            )
         if ft in _ACK_FRAME_TYPES:
             csi = self.csi if self.csi is not None else CSITelemetry(0.0, 0.0, 0)
             return _STRUCT_ACK.pack(
@@ -220,6 +229,12 @@ class ControlFrame:
                 src_call=unpack_callsign(src_b),
                 dst_call=unpack_callsign(dst_b),
                 csi=CSITelemetry.unpack(csi_b),
+            )
+        if ft is ControlFrameType.PACKET_ACK:
+            _, sid, token, crc, src_b = _STRUCT_PACKET_ACK.unpack(raw)
+            return cls(
+                frame_type=ft, session_id=sid, src_call=unpack_callsign(src_b),
+                seq=token, receipt_crc=crc,
             )
         if ft in _ACK_FRAME_TYPES:
             _, sid, seq, ack_bm, next_mcs, csi_b, rx_win, flags, src_b = _STRUCT_ACK.unpack(raw)

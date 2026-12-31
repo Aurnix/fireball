@@ -1,5 +1,7 @@
 # Fireball airtime experiments
 
+For single messages that fit one data window, see [Direct packet](DIRECT_PACKET.md) for a measured comparison with the fast connected mode below.
+
 ## Where the 7.21 kbps figure comes from
 
 The +20 dB row in `bench_snr_sweep_2400.py` fixes MCS 10 at 2.4 kHz. Each trial fits 991 payload bytes into a PHY subframe. With all five trials passing on their first attempt, the calculation is 991 × 8 / (1.0270833 × 1.07) = **7,214 bps**. The 7% allowance is an assumption. No stations exchange control frames in this calculation.

@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 
+from hf_ai_modem.arq.packet import packet_capacity
 from hf_ai_modem.arq.session import (
     DaemonConfig,
     FireballDaemon,
@@ -252,6 +253,26 @@ def run_loopback(args: argparse.Namespace, payload: bytes) -> dict:
     return run_session(args, [payload])
 
 
+def _packet_slots(args: argparse.Namespace, messages: Sequence[bytes]) -> int:
+    if not args.no_l4:
+        raise ValueError("--packet requires --no-l4 for raw bytes")
+    if args.bw != 2400:
+        raise ValueError("--packet requires --bw 2400")
+    if args.fixed_mcs not in range(3, 11):
+        raise ValueError("--packet requires --fixed-mcs from 3 to 10")
+    if len(messages) != 1:
+        raise ValueError("--packet accepts exactly one message")
+
+    capacity = packet_capacity(args.fixed_mcs)
+    size = len(messages[0])
+    if size > 5 * capacity:
+        raise ValueError(
+            f"--packet payload is {size} bytes. MCS {args.fixed_mcs} allows at most "
+            f"{5 * capacity} bytes in five slots. Reduce --payload-bytes or use connected mode."
+        )
+    return (size + capacity - 1) // capacity
+
+
 def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
     """Send a queue of distinct messages in order, retaining each message boundary."""
     if not messages or not all(messages):
@@ -259,6 +280,9 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
     app_bytes = sum(map(len, messages))
     if not all(map(math.isfinite, (args.snr, args.cfo, args.sfo))):
         raise ValueError("Channel parameters must be finite")
+    if args.retry_mcs is not None and not args.packet:
+        raise ValueError("--retry-mcs requires --packet")
+    burst = _packet_slots(args, messages) if args.packet else args.burst
     l4 = None if args.no_l4 else load_default_l4_codec()
     if not args.no_l4 and l4 is None:
         print("[fireball] L4 weights unavailable. Sending raw bytes.", file=sys.stderr)
@@ -276,8 +300,8 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
 
     settings = dict(
         max_bw_hz=args.bw,
-        burst_subframes=args.burst,
-        fast_control=args.fast_control,
+        burst_subframes=burst,
+        fast_control=args.fast_control or args.packet,
         use_l4=l4 is not None,
         fixed_mcs=args.fixed_mcs,
         realtime_pacing=False,
@@ -285,6 +309,9 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         ack_timeout_s=8.0,
         disc_timeout_s=4.0,
     )
+    if args.packet:
+        settings.update(packet_mode=True, packet_token_start=args.seed & 0xFFFF,
+                        packet_retry_mcs=args.retry_mcs, ack_timeout_s=2.5)
     cfg_a = DaemonConfig(callsign=args.call_a, **settings)
     cfg_b = DaemonConfig(callsign=args.call_b, **settings)
 
@@ -292,32 +319,38 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         FireballDaemon(hub.station_a, NullPTTController(), cfg_a, l4_codec=l4) as st_a,
         FireballDaemon(hub.station_b, NullPTTController(), cfg_b, l4_codec=l4) as st_b,
     ):
-        # For packet trains, enqueue while CALLING so the first window can
-        # take as many messages as fit. Unbatched CLI transfers wait as before.
-        if not st_a.connect(cfg_b.callsign, wait=len(messages) == 1, timeout_s=30.0):
-            raise RuntimeError("Connect handshake timed out")
-        wire_n = sum(st_a.send_data(payload) for payload in messages)
-        if not st_a.wait_tx_drained(timeout_s=120.0):
-            raise RuntimeError("Transfer timed out")
-        if not st_a.metrics.connected_mono:
-            raise RuntimeError("Connect handshake timed out")
-        received = all(st_b.recv_data(timeout_s=60.0) == payload for payload in messages)
-        if not st_a.disconnect(wait=True, timeout_s=15.0) or not st_a.metrics.disconnect_acked:
-            raise RuntimeError("Disconnect was not acknowledged")
+        if args.packet:
+            sent = st_a.send_packet(cfg_b.callsign, messages[0], mcs=args.fixed_mcs)
+            if not sent or not st_a.metrics.packet_acked:
+                raise RuntimeError(f"Packet was not acknowledged after {st_a.metrics.packet_attempts} attempts")
+            wire_n = app_bytes
+            received = st_b.recv_data(timeout_s=2.5) == messages[0]
+        else:
+            # Enqueue a train while CALLING so its first window can fit multiple messages.
+            if not st_a.connect(cfg_b.callsign, wait=len(messages) == 1, timeout_s=30.0):
+                raise RuntimeError("Connect handshake timed out")
+            wire_n = sum(st_a.send_data(payload) for payload in messages)
+            if not st_a.wait_tx_drained(timeout_s=120.0):
+                raise RuntimeError("Transfer timed out")
+            if not st_a.metrics.connected_mono:
+                raise RuntimeError("Connect handshake timed out")
+            received = all(st_b.recv_data(timeout_s=60.0) == payload for payload in messages)
+            if not st_a.disconnect(wait=True, timeout_s=15.0) or not st_a.metrics.disconnect_acked:
+                raise RuntimeError("Disconnect was not acknowledged")
         if not received or st_b.recv_data(timeout_s=0.0) is not None:
             raise RuntimeError("Received bytes differ from the transmitted payload")
         m = st_a.metrics
         if m.tx_app_bytes != app_bytes or m.tx_wire_bytes != wire_n:
             raise RuntimeError("Incomplete byte accounting")
         data_s = m.air_tx_data_s + m.air_rx_data_s
-        return {
+        result = {
             "pass": True,
             "channel": args.channel,
             "snr_db": args.snr,
             "bw_hz": args.bw,
-            "burst": args.burst,
+            "burst": burst,
             "use_l4": l4 is not None,
-            "fast_control": args.fast_control,
+            "fast_control": cfg_a.fast_control,
             "app_bytes": app_bytes,
             "wire_bytes": wire_n,
             "seconds": m.total_air_s,
@@ -334,6 +367,27 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
             "disconnect_acked": m.disconnect_acked,
             "rx_controls": m.rx_control_bursts,
         }
+        if args.packet:
+            result.update(packet_mode=True, packet_acked=m.packet_acked, packet_attempts=m.packet_attempts)
+    if args.packet:
+        # Both stations are stopped. Count every receipt that actually went
+        # on air, even when the sender could not decode an earlier reply.
+        peer = st_b.metrics
+        receipts = peer.tx_control_bursts
+        if not 1 <= receipts <= m.packet_attempts:
+            raise RuntimeError("Inconsistent packet receipt accounting")
+        control_s = m.air_tx_s - data_s + peer.air_tx_s
+        turns = (m.packet_attempts + receipts) * cfg_a.turnaround_s / 2
+        seconds = data_s + control_s + turns
+        result.update(packet_receipts_sent=receipts, packet_duplicates=peer.packet_duplicates,
+                      control_s=control_s, turnaround_s=turns, seconds=seconds,
+                      raw_bps=8 * wire_n / seconds, effective_bps=8 * app_bytes / seconds)
+        if args.retry_mcs is not None:
+            from hf_ai_modem.arq.packet import packet_capacity
+            result.update(retry_mcs=args.retry_mcs, packet_slot_history=[
+                1 + (wire_n - 1) // packet_capacity(mcs) for mcs in m.mcs_history
+            ])
+    return result
 
 
 def _cmd_loopback(args: argparse.Namespace) -> int:
@@ -347,6 +401,13 @@ def _cmd_loopback(args: argparse.Namespace) -> int:
         return 1
     if args.json:
         print(json.dumps(result, allow_nan=False))
+        return 0
+    if args.packet:
+        print(f"Packet PASS | {args.channel.upper()} SNR={args.snr:+.1f} dB | MCS path {result['mcs']}")
+        print(f"  Payload: {result['app_bytes']} B raw | Initial slots: {result['burst']} | "
+              f"Attempts: {result['packet_attempts']} | Receipt verified")
+        print(f"  Simulated airtime including receipt and turnaround: {result['seconds']:.3f} s")
+        print(f"  Packet net: {result['raw_bps']:,.1f} bps RAW")
         return 0
     # Keep the four-line report compatible with existing Skywave imports.
     ratio = result["app_bytes"] / result["wire_bytes"]
@@ -406,6 +467,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--bw", type=int, default=2400, choices=(500, 1200, 2400, 2700))
     p_l.add_argument("--burst", type=int, default=5, choices=(1, 2, 3, 4, 5))
     p_l.add_argument("--fast-control", action="store_true", help="Enable fast control on both loopback peers")
+    p_l.add_argument("--packet", action="store_true",
+                     help="Direct packet with receipt. Requires --no-l4, --fixed-mcs 3..10 and --bw 2400. "
+                          "Uses fast control and chooses 1..5 slots automatically, ignoring --burst.")
+    p_l.add_argument("--retry-mcs", type=int, choices=range(3, 10),
+                     help="With --packet, repeat at this lower MCS if the first receipt is missing")
     p_l.add_argument("--json", action="store_true", help="Emit one JSON result with unrounded simulated airtime")
     p_l.add_argument("--fixed-mcs", type=int, default=None)
     p_l.add_argument("--payload-bytes", type=int, default=5120, help="Synthetic email payload size (B)")

@@ -2,6 +2,8 @@
 
 **Experimental airtime branch** · [Fast controls, loss recovery and reproducible benchmarks](AIRTIME.md). Use `loopback --fast-control --no-l4 --json` to try the simulated link. Standard controls remain the default.
 
+For a single short payload, [Direct packet](DIRECT_PACKET.md) combines the address and data in one transmission and requests one receipt. Try `python -m hf_ai_modem.cli loopback --packet --no-l4 --snr 20 --fixed-mcs 10 --payload-bytes 938 --json`. This experimental CLI mode runs in software loopback only.
+
 **Fireball** is an open-source, AI-powered HF connected-mode ARQ digital protocol designed to operate inside a standard **2.4 kHz SSB passband** (with optional **2.7 kHz Wide-SSB** `< 2.8 kHz` FCC cap and **500 Hz / 1.2 kHz / 100 Hz** narrowband fallback), spanning **−26 dB** to **+27 dB** SNR in one unified modem.
 
 First-class targets: **Xiegu X6100 / OpenX6X00** (standalone ARMv7 Cortex-A7 NEON) as well as PC, Raspberry Pi 5, and companion-offload stations.

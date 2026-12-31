@@ -1,0 +1,269 @@
+"""Bounded direct packet exchange. The daemon thread owns the radio and timers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from math import isfinite
+from secrets import randbits
+from threading import Event, current_thread
+from time import monotonic
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from . import packet
+from .frames import (
+    FAST_CONTROL_BLOCKS, FAST_CONTROL_PROFILE, ControlFrame, ControlFrameType,
+    decode_control_burst, encode_control_burst,
+)
+from hf_ai_modem.modem import scfde_profile_for_mcs
+
+if TYPE_CHECKING:
+    from .session import FireballDaemon
+    from .detector import DetectedBurst
+
+
+@dataclass
+class _Flight:
+    iq: np.ndarray
+    receipt: ControlFrame
+    slots: int
+    mcs: int
+    limit: int
+    retry: tuple[ControlFrame, bytes] | None = None
+    first_receipt: ControlFrame | None = None
+    deadline: float = 0.0
+    done: Event = field(default_factory=Event)
+    acked: bool = False
+    error: Exception | None = None
+
+
+class PacketLink:
+    """One outstanding raw message per station. No connected ARQ state is shared."""
+
+    def __init__(self, station: FireballDaemon):
+        self.station = station
+        first = station.cfg.packet_token_start
+        if first is not None and (type(first) is not int or not 0 <= first <= 0xffff):
+            raise ValueError("Packet start token must fit in 16 bits")
+        self._token = randbits(16) if first is None else first
+        self.flight: _Flight | None = None
+        self.request: ControlFrame | None = None
+        self._expires = 0.0
+        self._seen: dict[tuple[str, int], tuple[bytes, float]] = {}
+
+    def cancel(self) -> None:
+        # Caller holds the station lock.
+        if self.flight is not None:
+            self.flight.done.set()
+            self.flight = None
+        self.request = None
+        self.station._detector.set_expected_data(None, None)
+
+    def send(self, peer: str, payload: bytes, mcs: int, attempts: int) -> bool:
+        from .session import SessionMetrics
+
+        st = self.station
+        peer = peer.strip().upper()
+        if not peer or peer == st.cfg.callsign or not st.cfg.callsign:
+            raise ValueError("A distinct source and destination are required")
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("Direct packets need nonempty raw bytes")
+        if type(mcs) is not int or not 3 <= mcs <= min(10, st._max_mcs):
+            raise ValueError("Direct packets require a 2.4 kHz MCS from 3 to 10")
+        if type(attempts) is not int or not 1 <= attempts <= 5:
+            raise ValueError("Choose 1 to 5 attempts")
+        if not isfinite(st.cfg.ack_timeout_s) or not 0 < st.cfg.ack_timeout_s <= 30:
+            raise ValueError("Packet receipt timeout must be positive and at most 30 s")
+        capacity = packet.packet_capacity(mcs)
+        slots = (len(payload) + capacity - 1) // capacity
+        if slots > 5:
+            raise ValueError(f"Direct packet exceeds {capacity * 5} bytes at MCS {mcs}")
+        retry_mcs = st.cfg.packet_retry_mcs
+        if retry_mcs is not None:
+            if type(retry_mcs) is not int or not 3 <= retry_mcs < mcs or attempts < 2:
+                raise ValueError("Choose a lower retry MCS of at least 3 and allow at least two attempts")
+            retry_cap = packet.packet_capacity(retry_mcs)
+            retry_slots = (len(payload) + retry_cap - 1) // retry_cap
+            if retry_slots > 5:
+                raise ValueError(f"Packet exceeds five slots at retry MCS {retry_mcs}")
+        with st._lock:
+            if (not st._thread or not st._thread.is_alive() or st._stop_ev.is_set()
+                    or current_thread() is st._thread):
+                raise RuntimeError("Call send_packet from outside a running daemon")
+            if self.flight or self.request:
+                raise RuntimeError("Packet station busy")
+            frame = packet.make_request(st.cfg.callsign, peer, self._token, mcs, slots)
+            tx = _Flight(packet.encode_packet(frame, payload), packet.make_receipt(frame, payload),
+                         slots, mcs, attempts)
+            if retry_mcs is not None:
+                tx.retry = (packet.make_request(st.cfg.callsign, peer, self._token, retry_mcs, retry_slots), payload)
+            self._token = (self._token + 1) & 0xffff
+            st.metrics = SessionMetrics(session_start_mono=monotonic(),
+                                        tx_app_bytes=len(payload), tx_wire_bytes=len(payload))
+            self.flight = tx
+        while not tx.done.wait(0.2):
+            with st._lock:
+                if not st._thread or not st._thread.is_alive() or st._stop_ev.is_set():
+                    if self.flight is tx:
+                        self.cancel()
+                    break
+        if tx.error is not None:
+            raise RuntimeError("Packet transmission failed") from tx.error
+        return tx.acked
+
+    def step(self) -> None:
+        st = self.station
+        now = monotonic()
+        with st._lock:
+            if self.request and now >= self._expires:
+                self.cancel()
+            tx = self.flight
+            if tx is None or now < tx.deadline:
+                return
+            m = st.metrics
+            if m.packet_attempts >= tx.limit:
+                m.disconnected_mono = now
+                self.cancel()
+                st._emit("PACKET_TIMEOUT", attempts=m.packet_attempts)
+                return
+        try:
+            # Re-encode only when necessary. The same token and bytes identify
+            # a retry even when both the data rate and the slot count change.
+            if m.packet_attempts and tx.retry is not None:
+                frame, payload = tx.retry
+                tx.retry = None
+                tx.first_receipt = tx.receipt
+                tx.receipt = packet.make_receipt(frame, payload)
+                _, tx.mcs, tx.slots = packet.parse_request(frame)
+                tx.iq = packet.encode_packet(frame, payload)
+            with st._lock:
+                if self.flight is not tx:
+                    return
+                m.packet_attempts += 1
+                m.mcs_history.append(tx.mcs)
+            duration = st._transmit_iq(tx.iq, is_control=False)
+        except Exception as exc:
+            with st._lock:
+                if self.flight is tx:
+                    tx.error = exc
+                    self.cancel()
+            return
+        with st._lock:
+            if self.flight is not tx:
+                return
+            if not duration:
+                self.cancel()
+                return
+            # One PTT event, with the header and guard already in the waveform.
+            m.air_tx_data_s -= packet.HEADER_SECONDS
+            m.tx_control_bursts += 1
+            m.fast_controls += 1
+            m.tx_subframes_sent += tx.slots
+            tx.deadline = monotonic() + st.cfg.ack_timeout_s
+
+    def receive(self, burst: DetectedBurst) -> None:
+        if not burst.is_control:
+            self._data(burst)
+            return
+        if burst.profile_name != FAST_CONTROL_PROFILE.name:
+            return
+        frame, _ = decode_control_burst(burst.iq, fast=True)
+        if frame is None:
+            return
+        with self.station._lock:
+            if frame.frame_type is ControlFrameType.PACKET_ACK:
+                self._receipt(frame)
+            elif frame.frame_type is ControlFrameType.PACKET_REQ:
+                self._header(frame)
+
+    def _receipt(self, frame: ControlFrame) -> None:
+        from .session import _burst_seconds
+
+        st = self.station
+        tx = self.flight
+        if tx is None or not tx.deadline or frame not in (tx.receipt, tx.first_receipt):
+            return
+        m = st.metrics
+        m.air_rx_s += _burst_seconds(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
+        if st.cfg.simulated_turnaround:
+            m.air_turnaround_s += st.cfg.turnaround_s / 2
+        m.rx_control_bursts += 1
+        m.fast_controls += 1
+        m.tx_subframes_acked = tx.slots
+        m.packet_acked = tx.acked = True
+        m.disconnected_mono = monotonic()
+        self.flight = None
+        tx.done.set()
+        st._emit("PACKET_ACK", peer=frame.src_call, attempts=m.packet_attempts)
+
+    def _header(self, frame: ControlFrame) -> None:
+        from .session import _burst_seconds
+
+        st = self.station
+        if (self.flight or frame.dst_call != st.cfg.callsign or not frame.src_call
+                or frame.src_call == st.cfg.callsign or st._max_mcs < 10):
+            return
+        try:
+            _, mcs, slots = packet.parse_request(frame)
+        except ValueError:
+            return
+        prof = scfde_profile_for_mcs(mcs)
+        duration = _burst_seconds(prof, slots * prof.blocks_per_subframe)
+        self.request = frame
+        self._expires = monotonic() + duration + 1.0
+        st._configure_rx_detector_locked(mcs, slots)
+        m = st.metrics
+        m.rx_control_bursts += 1
+        m.fast_controls += 1
+        m.air_rx_s += packet.HEADER_SECONDS
+        if st.cfg.simulated_turnaround:
+            m.air_turnaround_s += st.cfg.turnaround_s / 2
+
+    def _data(self, burst: DetectedBurst) -> None:
+        from .session import _burst_seconds
+
+        st = self.station
+        with st._lock:
+            frame = self.request
+            if frame is None or monotonic() > self._expires:
+                return
+            token, mcs, slots = packet.parse_request(frame)
+            profile = scfde_profile_for_mcs(mcs)
+            if burst.profile_name != profile.name:
+                return
+            st._detector.set_expected_data(None, None)
+            m = st.metrics
+            m.rx_data_bursts += 1
+            duration = _burst_seconds(profile, slots * profile.blocks_per_subframe)
+            m.air_rx_s += duration
+            m.air_rx_data_s += duration
+        data = packet.decode_packet_data(frame, burst.iq)
+        with st._lock:
+            if frame is not self.request or st._stop_ev.is_set():
+                return
+            self.request = None
+            if not data:
+                return
+            ack = packet.make_receipt(frame, data)
+            now = monotonic()
+            key = (frame.src_call, token)
+            self._seen = {k: v for k, v in self._seen.items() if v[1] > now}
+            if key in self._seen:
+                if self._seen[key][0] != data:
+                    return
+                m.packet_duplicates += 1
+            else:
+                # Never evict a still-valid entry to make room for a new one.
+                if len(self._seen) >= 512:
+                    return
+                self._seen[key] = (data, now + 240.0)
+                m.rx_wire_bytes += len(data)
+                st._rx_decode_queue.put((data, False))
+            # A retry with identical bytes gets a fresh receipt, no new delivery.
+            self._send_receipt(ack)
+
+    def _send_receipt(self, ack: ControlFrame) -> None:
+        st = self.station
+        if st._transmit_iq(encode_control_burst(ack, fast=True), is_control=True):
+            st.metrics.fast_controls += 1
