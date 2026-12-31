@@ -84,6 +84,7 @@ python benchmarks/bench_live_session.py
 ## Repository Layout
 
 - [`SPEC.md`](SPEC.md) — Protocol specification & architecture
+- [`ROADMAP.md`](ROADMAP.md) — Prioritized next steps & agent handoff (items 1–5)
 - [`models/MANIFEST.json`](models/MANIFEST.json) — SHA-256 pins & public release URLs for all normative artifacts
 - `src/hf_ai_modem/` — Python reference implementation (`l1_sim/`, `l2_phy/`, `l3_link/`, `l4_codec/`, `arq/`, `io/`, `cli.py`, `modem.py`)
 - `scripts/` — Training, NAS corpus builder, task-vector extraction, and model download scripts
@@ -94,7 +95,7 @@ python benchmarks/bench_live_session.py
 ## Status & Next Milestones
 
 - **Done:** Phases 1–4 complete in Python (L4 v2 INT8 RWKV + CopyCache + LZP + Fast Weights + Task Vectors, 14-rung zero-gap PHY, 5G-NR LDPC + OSD-2 + 5 s interleaving, Phase 4 INT8 CNN RX trained on real X6100 IQ) **plus live soundcard / OpenX6X00 `/run/ardop.sock` + Hamlib `rigctld` connected-mode ARQ daemon, TCP TNC server, and `fireball` CLI**.
-- **Next:** Two-station over-the-air RF bench test (PC ↔ X6100), L4 v0.3 INT8 transient-activation unlock (`-0.135 bpb`), and Phase 5 C99 + ARMv7 NEON port for standalone Xiegu X6100 deployment.
+- **Next:** See [`ROADMAP.md`](ROADMAP.md) — (1) Fast-ACK + live Deep Floor + lost-ACK hardening, (2) real PC ↔ X6100 hardware bench test & Pat/Winlink interop, (3) L4 v0.3 INT8 kernel unlock (`−0.135 bpb`), (4) Phase 5 C99 + ARMv7 NEON standalone X6100 port, (5) `0x04` L4-Full & `0x05` neural image codec.
 
 ## License
 
