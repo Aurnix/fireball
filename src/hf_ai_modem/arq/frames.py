@@ -69,11 +69,19 @@ FAST_CONTROL_PROFILE = replace(
 )
 FAST_CONTROL_N_TX_BITS = FAST_CONTROL_BLOCKS * FAST_CONTROL_PROFILE.data_syms  # 4 * 84 = 336
 
+# The longer PN-Chu halves distinguish a shared header/data waveform from
+# both standalone fast controls (56) and ordinary data bursts (64).
+COMBINED_PROFILE = replace(
+    SCFDE_PROFILES["scfde_2400"], name="scfde_2400_combined", preamble_half_len=72
+)
+
 
 def resolve_arq_profile(profile: SCFDEProfile | str) -> SCFDEProfile:
-    """Resolve a detected profile without registering fast control as a data MCS."""
+    """Resolve detected ARQ waveforms without registering additional data MCSs."""
     if profile == FAST_CONTROL_PROFILE.name:
         return FAST_CONTROL_PROFILE
+    if profile == COMBINED_PROFILE.name:
+        return COMBINED_PROFILE
     return resolve_scfde_profile(profile)
 
 
@@ -283,13 +291,18 @@ def _check_control_crc_and_frame(info_bits: np.ndarray) -> bool:
     return True
 
 
-def encode_control_burst(frame: ControlFrame, *, fast: bool = False) -> np.ndarray:
-    """Encode 9600 Hz complex IQ. Robust 500 Hz remains the default."""
+def _encode_control_bits(frame: ControlFrame, *, fast: bool) -> np.ndarray:
+    """CRC, LDPC and interleaving shared by standalone and embedded controls."""
     payload = frame.pack()
     crc = crc16_ccitt(payload)
     info_bits = unpack_bits_msb(payload + struct.pack("!H", crc), CONTROL_K_BITS)
     coded = _get_control_ldpc(fast).encode(info_bits, rv=0)
-    coded_tx = interleave_bits(coded)
+    return interleave_bits(coded)
+
+
+def encode_control_burst(frame: ControlFrame, *, fast: bool = False) -> np.ndarray:
+    """Encode 9600 Hz complex IQ. Robust 500 Hz remains the default."""
+    coded_tx = _encode_control_bits(frame, fast=fast)
     profile = FAST_CONTROL_PROFILE if fast else CONTROL_PROFILE
     iq, _ = sc_fde_tx_burst(coded_tx, "pi/2-bpsk", profile=profile)
     return iq.astype(np.complex64, copy=False)
@@ -504,6 +517,20 @@ def _coherent_control_sync_and_demod(
     return llrs, diag
 
 
+def _decode_control_llrs(llrs: np.ndarray, *, fast: bool, osd_order: int = 2) -> ControlFrame | None:
+    """Check the LDPC codeword and control CRC after waveform-specific demodulation."""
+    info, ok = _get_control_ldpc(fast).decode(
+        deinterleave_llrs(llrs),
+        rv=0,
+        max_iter=150,
+        osd_order=osd_order,
+        crc_check=_check_control_crc_and_frame,
+    )
+    if not ok:
+        return None
+    return ControlFrame.unpack(pack_bits_msb(info)[:CONTROL_PAYLOAD_BYTES])
+
+
 def decode_control_burst(
     rx_iq: np.ndarray,
     *,
@@ -524,17 +551,9 @@ def decode_control_burst(
             profile=FAST_CONTROL_PROFILE if fast else CONTROL_PROFILE,
             known_noise_var=known_noise_var,
         )
-        rx_llrs = deinterleave_llrs(llrs_tx)
-        dec_info, ok = ldpc.decode(
-            rx_llrs,
-            rv=0,
-            max_iter=150,
-            osd_order=osd_order,
-            crc_check=_check_control_crc_and_frame,
-        )
-        if ok:
-            body = pack_bits_msb(dec_info)[:CONTROL_PAYLOAD_BYTES]
-            return ControlFrame.unpack(body), diag
+        frame = _decode_control_llrs(llrs_tx, fast=fast, osd_order=osd_order)
+        if frame is not None:
+            return frame, diag
     except ValueError:
         return None, None
 
@@ -546,17 +565,9 @@ def decode_control_burst(
     fb = _coherent_control_sync_and_demod(rx_iq, known_noise_var=known_noise_var)
     if fb is not None:
         llrs_fb_tx, diag_fb = fb
-        rx_llrs_fb = deinterleave_llrs(llrs_fb_tx)
-        dec_info, ok = ldpc.decode(
-            rx_llrs_fb,
-            rv=0,
-            max_iter=150,
-            osd_order=osd_order,
-            crc_check=_check_control_crc_and_frame,
-        )
-        if ok:
-            body = pack_bits_msb(dec_info)[:CONTROL_PAYLOAD_BYTES]
-            return ControlFrame.unpack(body), diag_fb
+        frame = _decode_control_llrs(llrs_fb_tx, fast=False, osd_order=osd_order)
+        if frame is not None:
+            return frame, diag_fb
         if diag is None:
             diag = diag_fb
 

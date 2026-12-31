@@ -516,6 +516,7 @@ def rx_demod_scfde_burst(
     denoiser=None,
     equalizer=None,
     auto_bypass_high_snr: bool = True,
+    coherent_uw: bool = False,
 ) -> tuple[np.ndarray, RXDiagnostics]:
     """Full UW-SC-FDE receiver for any `SCFDEProfile` (500/2400/2700 Hz) + Phase 4 Neural RX."""
     prof = resolve_scfde_profile(profile)
@@ -611,7 +612,16 @@ def rx_demod_scfde_burst(
     # Empirical-Bayes LMMSE (Wiener) temporal smoothing of the per-UW channel snapshots:
     # noise-aware, self-tuning to the measured Doppler correlation (no fixed FIR taps).
     chan_wiener_stats: dict | None = None
-    if n_blocks >= 4:
+    if coherent_uw:
+        # A short header has too few UW snapshots for the adaptive Wiener
+        # smoother. Fit one channel across its pilots. Averaging T snapshots
+        # leaves (T-1)/T of the noise in the residual and 1/T in the estimate.
+        h_list[:] = np.mean(h_list, axis=0)
+        chan_wiener_stats = {
+            "resid_df": n_blocks / len(h_list),
+            "mid_post_factor": np.full(n_blocks, 1.0 / len(h_list)),
+        }
+    elif n_blocks >= 4:
         h_list, chan_wiener_stats = lmmse_smooth_uw_channels(h_list, return_stats=True)
 
     # 7. Estimate per-bin block-length Noise + QRM PSD

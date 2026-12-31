@@ -280,8 +280,11 @@ def _packet_block_report(args: argparse.Namespace, m: SessionMetrics) -> dict:
     per_slot = profile.blocks_per_subframe
     blocks = m.packet_block_history
     attempts = m.packet_attempts
+    combined = m.packet_combined_attempts
+    if type(combined) is not int or combined != (min(attempts, 2) if args.combined_burst else 0):
+        raise RuntimeError("Inconsistent combined packet attempt count")
     if not (1 <= attempts <= 3 and attempts == len(blocks) == len(m.mcs_history)
-            == m.tx_data_bursts == m.tx_control_bursts):
+            == m.tx_data_bursts == m.tx_control_bursts + combined):
         raise RuntimeError("Inconsistent packet attempt counters")
     slots = []
     for index, (mcs, count) in enumerate(zip(m.mcs_history, blocks)):
@@ -299,8 +302,17 @@ def _packet_block_report(args: argparse.Namespace, m: SessionMetrics) -> dict:
     if sum(slots) != m.tx_subframes_sent or m.tx_subframes_acked not in slots:
         raise RuntimeError("Inconsistent packet slot counters")
     full = sum(slots) * per_slot
+    header_saved = combined * (packet.HEADER_SECONDS - packet.COMBINED_HEADER_SECONDS)
+    # A combined header adds only its incremental waveform duration. The
+    # shared preamble remains in the data portion for both formats.
+    header_s = m.air_tx_s - m.air_tx_data_s
+    if not math.isclose(header_s, attempts * packet.HEADER_SECONDS - header_saved, abs_tol=1e-9):
+        raise RuntimeError("Inconsistent packet header airtime")
     report = {
         "variable_burst": args.variable_burst,
+        "combined_burst": args.combined_burst,
+        "packet_combined_attempts": combined,
+        "packet_header_saved_s": header_saved,
         "packet_block_history": blocks,
         "packet_full_blocks": full,
         "packet_saved_s": (full - sum(blocks)) * profile.block_syms / profile.fs_sym,
@@ -319,6 +331,8 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         raise ValueError("Channel parameters must be finite")
     if args.retry_mcs is not None and not args.packet:
         raise ValueError("--retry-mcs requires --packet")
+    if args.combined_burst and not (args.packet and args.variable_burst):
+        raise ValueError("--combined-burst requires --packet and --variable-burst")
     if args.variable_burst and not args.packet:
         raise ValueError("--variable-burst requires --packet")
     burst = _packet_slots(args, messages) if args.packet else args.burst
@@ -349,8 +363,8 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         disc_timeout_s=4.0,
     )
     if args.packet:
-        settings.update(packet_mode=True, variable_burst=args.variable_burst, packet_token_start=args.seed & 0xFFFF,
-                        packet_retry_mcs=args.retry_mcs, ack_timeout_s=2.5)
+        settings.update(packet_mode=True, variable_burst=args.variable_burst, combined_burst=args.combined_burst,
+                        packet_token_start=args.seed & 0xFFFF, packet_retry_mcs=args.retry_mcs, ack_timeout_s=2.5)
     cfg_a = DaemonConfig(callsign=args.call_a, **settings)
     cfg_b = DaemonConfig(callsign=args.call_b, **settings)
 
@@ -413,7 +427,11 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         # on air, even when the sender could not decode an earlier reply.
         peer = st_b.metrics
         receipts = peer.tx_control_bursts
-        if not 1 <= receipts <= m.packet_attempts:
+        # The sender accepts exactly one receipt. The peer may have sent
+        # more copies of that same length before the final ACK was decoded.
+        if not (1 <= receipts <= m.packet_attempts and m.rx_control_bursts == 1
+                and m.fast_controls == m.tx_control_bursts + 1 and m.air_rx_s > 0
+                and math.isclose(peer.air_tx_s, receipts * m.air_rx_s, abs_tol=1e-9)):
             raise RuntimeError("Inconsistent packet receipt accounting")
         control_s = m.air_tx_s - data_s + peer.air_tx_s
         turns = (m.packet_attempts + receipts) * cfg_a.turnaround_s / 2
@@ -444,6 +462,9 @@ def _cmd_loopback(args: argparse.Namespace) -> int:
         mode = "variable" if result["variable_burst"] else "full"
         print(f"  Data blocks per attempt ({mode}): {result['packet_block_history']} | "
               f"Full slots: {result['packet_full_blocks']} blocks | Saved: {result['packet_saved_s']:.3f} s")
+        if result["combined_burst"]:
+            print(f"  Combined attempts: {result['packet_combined_attempts']} | "
+                  f"Header airtime saved: {result['packet_header_saved_s']:.3f} s")
         print(f"  Simulated airtime including receipt and turnaround: {result['seconds']:.3f} s")
         print(f"  Packet net: {result['raw_bps']:,.1f} bps RAW")
         return 0
@@ -513,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--variable-burst", action="store_true",
                      help="With --packet, shorten the final slot to fit the data. The third attempt uses "
                           "full slots at the retry MCS if configured, otherwise at the initial MCS.")
+    p_l.add_argument("--combined-burst", action="store_true",
+                     help="With --packet --variable-burst, combine header and data under one preamble. "
+                          "A third attempt uses a separate header and full slots.")
     p_l.add_argument("--json", action="store_true", help="Emit one JSON result with unrounded simulated airtime")
     p_l.add_argument("--fixed-mcs", type=int, default=None)
     p_l.add_argument("--payload-bytes", type=int, default=5120, help="Synthetic email payload size (B)")

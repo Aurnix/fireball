@@ -7,10 +7,23 @@ import struct
 
 import numpy as np
 
-from hf_ai_modem.arq.frames import ControlFrame, ControlFrameType, encode_control_burst, pack_callsign
+from hf_ai_modem.arq.frames import (
+    COMBINED_PROFILE,
+    FAST_CONTROL_N_TX_BITS,
+    ControlFrame,
+    ControlFrameType,
+    _decode_control_llrs,
+    _encode_control_bits,
+    encode_control_burst,
+    pack_callsign,
+)
 from hf_ai_modem.constants import BASEBAND_FS_HZ, MCS_TABLE, SCFDE_PROFILES
 from hf_ai_modem.l2_phy.classical_rx import rx_demod_scfde_burst
-from hf_ai_modem.l2_phy.sc_fde_tx import bits_per_constellation_symbol, sc_fde_tx_burst
+from hf_ai_modem.l2_phy.sc_fde_tx import (
+    bits_per_constellation_symbol,
+    demap_symbols_to_llrs,
+    sc_fde_tx_burst,
+)
 from hf_ai_modem.l3_link.interleaver import deinterleave_llrs, interleave_bits
 from hf_ai_modem.l3_link.ldpc import NRBG2LDPC, crc32_ieee
 from hf_ai_modem.modem import (
@@ -27,6 +40,13 @@ _MAX_SLOTS = 5
 _SLOT = struct.Struct("!HBB")  # token, zero-based slot index, total slots
 _GAP_SAMPLES = round(0.080 * BASEBAND_FS_HZ)
 HEADER_SECONDS = 0.300 + _GAP_SAMPLES / BASEBAND_FS_HZ
+
+COMBINED_HEADER_BLOCKS = 2
+COMBINED_HEADER_SECONDS = (
+    2 * (COMBINED_PROFILE.preamble_half_len - _PROFILE.preamble_half_len)
+    + COMBINED_HEADER_BLOCKS * _PROFILE.block_syms
+) / _PROFILE.fs_sym
+_HEADER_MODULATION = "pi/4-QPSK"
 
 
 def _validate_mode(mcs: int, slots: int) -> None:
@@ -168,8 +188,8 @@ def _stripe_order(total: int) -> np.ndarray:
     return order[order < total]
 
 
-def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
-    """Build a continuous 9.6 kHz IQ transmission with one header and one data preamble."""
+def _encode_data_bits(frame: ControlFrame, payload: bytes) -> tuple[int, np.ndarray]:
+    """Build the identical striped data field for either packet waveform."""
     token, mcs, lengths = _parse(frame)
     capacity = sum(packet_capacity(mcs, n) for n in lengths)
     if len(payload) > capacity:
@@ -186,6 +206,12 @@ def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
         bit_pos += ldpc.n_tx
     blocks = sum(lengths)
     bits = coded.reshape(blocks, -1)[_stripe_order(blocks)].ravel()
+    return mcs, bits
+
+
+def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
+    """Build a continuous 9.6 kHz IQ transmission with one header and one data preamble."""
+    mcs, bits = _encode_data_bits(frame, payload)
     mode = MCS_TABLE[mcs]
     data, _ = sc_fde_tx_burst(
         bits, mode.modulation, profile=_PROFILE,
@@ -193,6 +219,60 @@ def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
     )
     header = encode_control_burst(frame, fast=True)
     return np.concatenate((header, np.zeros(_GAP_SAMPLES, dtype=np.complex64), data))
+
+
+def encode_combined(frame: ControlFrame, payload: bytes) -> np.ndarray:
+    """Share one preamble, UW sequence and pulse-shaping filter across header and data."""
+    mcs, bits = _encode_data_bits(frame, payload)
+    mode = MCS_TABLE[mcs]
+    iq, _ = sc_fde_tx_burst(
+        bits, mode.modulation, profile=COMBINED_PROFILE,
+        prefix=(_encode_control_bits(frame, fast=True), _HEADER_MODULATION),
+        clip_papr_db=mode.papr_target_db if mcs >= 6 else None,
+    )
+    return iq
+
+
+def decode_combined_header(iq: np.ndarray) -> ControlFrame | None:
+    """Read the first two blocks using the first data UW as the closing pilot."""
+    if len(iq) < COMBINED_HEADER_BLOCKS * _PROFILE.block_syms * _PROFILE.sps:
+        return None
+    try:
+        llrs, _ = rx_demod_scfde_burst(
+            iq, _HEADER_MODULATION, profile=COMBINED_PROFILE,
+            n_blocks=COMBINED_HEADER_BLOCKS, n_coded_bits=FAST_CONTROL_N_TX_BITS,
+            coherent_uw=True,
+        )
+        frame = _decode_control_llrs(llrs, fast=True)
+        if frame is not None:
+            parse_request(frame)
+        return frame
+    except ValueError:
+        return None
+
+
+def decode_combined_data(frame: ControlFrame, iq: np.ndarray) -> bytes | None:
+    """Equalize the full burst using all UW pilots, demapping each constellation separately."""
+    token, mcs, lengths = _parse(frame)
+    blocks = sum(lengths) + COMBINED_HEADER_BLOCKS
+    if len(iq) < blocks * _PROFILE.block_syms * _PROFILE.sps:
+        return None
+    try:
+        # The UW equalizer tracks phase and timing without decision feedback.
+        # Request only the header LLRs, then restart data mapping at symbol zero.
+        header_llrs, diag = rx_demod_scfde_burst(
+            iq, _HEADER_MODULATION, profile=COMBINED_PROFILE,
+            n_blocks=blocks, n_coded_bits=FAST_CONTROL_N_TX_BITS,
+        )
+        if _decode_control_llrs(header_llrs, fast=True) != frame:
+            return None
+    except ValueError:
+        return None
+    start = COMBINED_HEADER_BLOCKS * _PROFILE.data_syms
+    noise = np.repeat(diag.eff_nv_blocks[COMBINED_HEADER_BLOCKS:], _PROFILE.data_syms)
+    llrs = demap_symbols_to_llrs(diag.eq_symbols[start:], MCS_TABLE[mcs].modulation, noise)
+    codecs = [_codec(mcs, n) for n in lengths]
+    return _decode_data_llrs(frame, token, codecs, sum(lengths), llrs)
 
 
 def decode_packet_data(frame: ControlFrame, iq: np.ndarray) -> bytes | None:
@@ -210,6 +290,16 @@ def decode_packet_data(frame: ControlFrame, iq: np.ndarray) -> bytes | None:
         )
     except ValueError:
         return None
+    return _decode_data_llrs(frame, token, codecs, blocks, llrs)
+
+
+def _decode_data_llrs(
+    frame: ControlFrame, token: int, codecs: list[NRBG2LDPC], blocks: int, llrs: np.ndarray
+) -> bytes | None:
+    """Undo the data stripe order and verify all addressed slots before delivery."""
+    n_bits = sum(c.n_tx for c in codecs)
+    if len(llrs) != n_bits:
+        return None
     ordered = np.empty_like(llrs)
     ordered.reshape(blocks, -1)[_stripe_order(blocks)] = llrs.reshape(blocks, -1)
     unmasked = np.where(_whitening(frame, n_bits), -ordered, ordered)
@@ -220,7 +310,7 @@ def decode_packet_data(frame: ControlFrame, iq: np.ndarray) -> bytes | None:
         bit_pos += ldpc.n_tx
         info, _ = ldpc.decode(slot_llrs, rv=0, max_iter=SCFDE_BP_MAX_ITER)
         raw, ok = _unpack_and_check_crc32(info)
-        if not ok or raw[:_SLOT.size] != _SLOT.pack(token, i, len(lengths)):
+        if not ok or raw[:_SLOT.size] != _SLOT.pack(token, i, len(codecs)):
             return None
         payload.extend(raw[_SLOT.size:])
     return bytes(payload)

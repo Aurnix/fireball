@@ -417,8 +417,9 @@ def sc_fde_tx_burst(
     clip_papr_db: float | None = None,
     lead_silence_syms: int | None = None,
     tail_silence_syms: int | None = None,
+    prefix: tuple[np.ndarray, str] | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Generate complete baseband UW-SC-FDE TX burst for any `SCFDEProfile` (500/2400/2700 Hz)."""
+    """Generate one UW-SC-FDE burst, optionally starting with (bits, modulation) header blocks."""
     prof = resolve_scfde_profile(profile)
     eff_sps = prof.sps if sps is None else sps
     eff_alpha = prof.rrc_alpha if alpha is None else alpha
@@ -426,6 +427,14 @@ def sc_fde_tx_burst(
     eff_tail = (8 if prof.sps >= 20 else 16) if tail_silence_syms is None else tail_silence_syms
 
     data_syms = map_bits_to_symbols(coded_bits, modulation)
+    n_coded_bits = len(coded_bits)
+    if prefix is not None:
+        header_bits, header_modulation = prefix
+        header_syms = map_bits_to_symbols(header_bits, header_modulation)
+        if not len(header_syms) or len(header_syms) % prof.data_syms:
+            raise ValueError("Header symbols must fill whole SC-FDE blocks")
+        data_syms = np.concatenate((header_syms, data_syms))
+        n_coded_bits += len(header_bits)
     n_data_syms = len(data_syms)
     n_blocks = int(np.ceil(n_data_syms / prof.data_syms))
     payload_stream = assemble_uw_scfde_blocks(
@@ -454,7 +463,7 @@ def sc_fde_tx_burst(
 
     meta = {
         "profile": prof.name,
-        "n_coded_bits": len(coded_bits),
+        "n_coded_bits": n_coded_bits,
         "n_data_syms": n_data_syms,
         "n_blocks": n_blocks,
         "preamble_len_syms": len(preamble),

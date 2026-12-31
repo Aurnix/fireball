@@ -6,6 +6,8 @@ For a single short payload, [Direct packet](DIRECT_PACKET.md) combines the addre
 
 Add `--variable-burst` to shorten the final Direct slot in 50 ms steps. [Variable bursts](VARIABLE_BURST.md) explains packet sizes, compatibility and timing. Try 190 bytes for a four-block example at MCS 10.
 
+Add `--combined-burst` alongside `--packet --variable-burst` to send the request and data under one preamble. [Combined bursts](COMBINED_BURST.md) describes the 272 ms saving per attempt, verified receipts, full-slot fallback and fading results.
+
 **Fireball** is an open-source, AI-powered HF connected-mode ARQ digital protocol designed to operate inside a standard **2.4 kHz SSB passband** (with optional **2.7 kHz Wide-SSB** `< 2.8 kHz` FCC cap and **500 Hz / 1.2 kHz / 100 Hz** narrowband fallback), spanning **−26 dB** to **+27 dB** SNR in one unified modem.
 
 First-class targets: **Xiegu X6100 / OpenX6X00** (standalone ARMv7 Cortex-A7 NEON) as well as PC, Raspberry Pi 5, and companion-offload stations.

@@ -8,6 +8,7 @@ import numpy as np
 from scipy.signal import lfilter
 
 from hf_ai_modem.arq.frames import (
+    ControlFrame,
     CONTROL_BLOCKS,
     CONTROL_PROFILE,
     FAST_CONTROL_BLOCKS,
@@ -33,6 +34,7 @@ class DetectedBurst:
     est_cfo_hz: float
     metric: float
     sample_index: int
+    packet_header: ControlFrame | None = None
 
 
 def pre_guard_samples(profile: SCFDEProfile | str) -> int:
@@ -60,6 +62,7 @@ class _PendingCapture:
     burst_len: int
     est_cfo_hz: float
     metric: float
+    packet_header: ControlFrame | None = None
 
 
 class _ProfileWatcher:
@@ -349,6 +352,8 @@ class StreamingPreambleDetector:
         )
         self._data_watcher: _ProfileWatcher | None = None
         self._fast_watcher: _ProfileWatcher | None = None
+        self._combined_watcher: _ProfileWatcher | None = None
+        self._packet_call: str | None = None
         self._raw_buf = np.zeros(0, dtype=np.complex64)
         self._raw_base = 0
         self._raw_end = 0
@@ -370,6 +375,22 @@ class StreamingPreambleDetector:
             )
             watcher.mf_base = watcher.scan_pos = watcher.cooldown_until = self._raw_end
             self._fast_watcher = watcher
+
+    def set_combined_packets(self, callsign: str | None) -> None:
+        """Listen for self-describing Direct bursts only on packet stations."""
+        from . import packet
+
+        self._packet_call = callsign
+        if callsign is None:
+            self._combined_watcher = None
+        elif self._combined_watcher is None:
+            watcher = _ProfileWatcher(
+                packet.COMBINED_PROFILE, packet.COMBINED_HEADER_BLOCKS, is_control=False,
+                fs_hz=self.fs_hz, max_cfo_hz=self.max_cfo_hz, sc_thresh=self.sc_thresh_control,
+                rho2_thresh=self.rho2_thresh, p2m_thresh=self.p2m_thresh,
+            )
+            watcher.mf_base = watcher.scan_pos = watcher.cooldown_until = self._raw_end
+            self._combined_watcher = watcher
 
     def set_expected_data(self, profile_name: str | None, n_blocks: int | None) -> None:
         """Configure optional secondary data profile/length watcher for connected sessions."""
@@ -409,7 +430,8 @@ class StreamingPreambleDetector:
             watcher.reset()
 
     def _watchers(self) -> list[_ProfileWatcher]:
-        return [w for w in (self._ctrl_watcher, self._fast_watcher, self._data_watcher) if w is not None]
+        return [w for w in (self._ctrl_watcher, self._fast_watcher, self._data_watcher,
+                            self._combined_watcher) if w is not None]
 
     def _extract_burst(self, w: _ProfileWatcher) -> DetectedBurst | None:
         cap = w.pending
@@ -432,13 +454,30 @@ class StreamingPreambleDetector:
             sample_idx = 0
 
         w.pending = None
+        prefix = w is self._combined_watcher and cap.packet_header is None
+        if prefix:
+            from . import packet
+
+            # Initial slice ends at the UW after the two coded header blocks.
+            # Extend this SAME capture so no body samples are lost, even when
+            # the input chunk already contains the whole transmission.
+            frame = packet.decode_combined_header(iq)
+            if frame is None or frame.dst_call != self._packet_call or frame.src_call == self._packet_call:
+                return None
+            extra = packet.request_blocks(frame) * w.profile.block_syms * w.sps
+            cap.burst_len += extra
+            cap.packet_header = frame
+            w.cooldown_until += extra
+            w.scan_pos = w.cooldown_until
+            w.pending = cap
         return DetectedBurst(
             profile_name=w.profile.name,
-            is_control=w.is_control,
+            is_control=w.is_control or prefix,
             iq=iq,
             est_cfo_hz=cap.est_cfo_hz,
             metric=cap.metric,
             sample_index=sample_idx,
+            packet_header=cap.packet_header,
         )
 
     def feed(self, iq_chunk: np.ndarray) -> list[DetectedBurst]:
@@ -460,8 +499,13 @@ class StreamingPreambleDetector:
                 if w.pending is not None:
                     burst = self._extract_burst(w)
                     if burst is None:
-                        break
+                        if w.pending is not None:
+                            break
+                        # Invalid or foreign header. Resume scanning the chunk.
+                        continue
                     emitted.append(burst)
+                    if w.pending is not None:
+                        continue
                 new_caps = w.scan_for_triggers()
                 if not new_caps:
                     break

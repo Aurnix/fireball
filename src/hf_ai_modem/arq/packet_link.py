@@ -27,9 +27,10 @@ if TYPE_CHECKING:
 class _Flight:
     payload: bytes
     requests: tuple[ControlFrame, ...]
+    combined_attempts: int
     # Only receipts for a waveform actually sent may confirm this delivery.
     receipts: dict[ControlFrame, int] = field(default_factory=dict)
-    encoded: ControlFrame | None = None
+    encoded: tuple[ControlFrame, bool] | None = None
     iq: np.ndarray | None = None
     deadline: float = 0.0
     done: Event = field(default_factory=Event)
@@ -48,6 +49,7 @@ class PacketLink:
         self._token = randbits(16) if first is None else first
         self.flight: _Flight | None = None
         self.request: ControlFrame | None = None
+        self._combined_rx = False
         self._expires = 0.0
         self._seen: dict[tuple[str, int], tuple[bytes, float]] = {}
 
@@ -104,7 +106,10 @@ class PacketLink:
                 raise RuntimeError("Call send_packet from outside a running daemon")
             if self.flight or self.request:
                 raise RuntimeError("Packet station busy")
-            tx = _Flight(payload, self._requests(peer, len(payload), mcs, attempts))
+            # A single attempt uses the requested mode. With retries, reserve
+            # the last attempt for a full-length legacy Direct transmission.
+            combined = max(1, attempts - 1) if st.cfg.combined_burst else 0
+            tx = _Flight(payload, self._requests(peer, len(payload), mcs, attempts), combined)
             self._token = (self._token + 1) & 0xffff
             st.metrics = SessionMetrics(session_start_mono=monotonic(),
                                         tx_app_bytes=len(payload), tx_wire_bytes=len(payload))
@@ -140,9 +145,11 @@ class PacketLink:
             frame = tx.requests[m.packet_attempts]
             _, mcs, slots = packet.parse_request(frame)
             blocks = packet.request_blocks(frame)
-            if frame != tx.encoded:
-                tx.iq = packet.encode_packet(frame, tx.payload)
-                tx.encoded = frame
+            combined = m.packet_attempts < tx.combined_attempts
+            if (frame, combined) != tx.encoded:
+                encode = packet.encode_combined if combined else packet.encode_packet
+                tx.iq = encode(frame, tx.payload)
+                tx.encoded = (frame, combined)
             with st._lock:
                 if self.flight is not tx:
                     return
@@ -163,10 +170,15 @@ class PacketLink:
             if not duration:
                 self.cancel()
                 return
-            # One PTT event, with the header and guard already in the waveform.
-            m.air_tx_data_s -= packet.HEADER_SECONDS
-            m.tx_control_bursts += 1
-            m.fast_controls += 1
+            # Charge only the incremental header time. Combined requests
+            # carry their own two blocks, without a separate fast control.
+            if combined:
+                m.packet_combined_attempts += 1
+                m.air_tx_data_s -= packet.COMBINED_HEADER_SECONDS
+            else:
+                m.air_tx_data_s -= packet.HEADER_SECONDS
+                m.tx_control_bursts += 1
+                m.fast_controls += 1
             m.tx_subframes_sent += slots
             tx.receipts[packet.make_receipt(frame, tx.payload)] = slots
             tx.deadline = monotonic() + st.cfg.ack_timeout_s
@@ -174,6 +186,10 @@ class PacketLink:
     def receive(self, burst: DetectedBurst) -> None:
         if not burst.is_control:
             self._data(burst)
+            return
+        if burst.packet_header is not None:
+            with self.station._lock:
+                self._header(burst.packet_header, combined=True)
             return
         if burst.profile_name != FAST_CONTROL_PROFILE.name:
             return
@@ -206,7 +222,7 @@ class PacketLink:
         tx.done.set()
         st._emit("PACKET_ACK", peer=frame.src_call, attempts=m.packet_attempts)
 
-    def _header(self, frame: ControlFrame) -> None:
+    def _header(self, frame: ControlFrame, *, combined: bool = False) -> None:
         from .session import _burst_seconds
 
         st = self.station
@@ -221,12 +237,20 @@ class PacketLink:
         prof = scfde_profile_for_mcs(mcs)
         duration = _burst_seconds(prof, blocks)
         self.request = frame
+        self._combined_rx = combined
         self._expires = monotonic() + duration + 1.0
-        st._detector.set_expected_data(prof.name, blocks)
+        # A combined capture already owns the preamble and the body samples.
+        if combined:
+            st._detector.set_expected_data(None, None)
+        else:
+            st._detector.set_expected_data(prof.name, blocks)
         m = st.metrics
-        m.rx_control_bursts += 1
-        m.fast_controls += 1
-        m.air_rx_s += packet.HEADER_SECONDS
+        if combined:
+            m.air_rx_s += packet.COMBINED_HEADER_SECONDS
+        else:
+            m.rx_control_bursts += 1
+            m.fast_controls += 1
+            m.air_rx_s += packet.HEADER_SECONDS
         if st.cfg.simulated_turnaround:
             m.air_turnaround_s += st.cfg.turnaround_s / 2
 
@@ -240,7 +264,13 @@ class PacketLink:
                 return
             token, mcs, _ = packet.parse_request(frame)
             profile = scfde_profile_for_mcs(mcs)
-            if burst.profile_name != profile.name:
+            combined = burst.packet_header is not None
+            if combined != self._combined_rx:
+                return
+            if combined:
+                if burst.packet_header is not frame or burst.profile_name != packet.COMBINED_PROFILE.name:
+                    return
+            elif burst.profile_name != profile.name:
                 return
             st._detector.set_expected_data(None, None)
             m = st.metrics
@@ -248,7 +278,8 @@ class PacketLink:
             duration = _burst_seconds(profile, packet.request_blocks(frame))
             m.air_rx_s += duration
             m.air_rx_data_s += duration
-        data = packet.decode_packet_data(frame, burst.iq)
+        decode = packet.decode_combined_data if combined else packet.decode_packet_data
+        data = decode(frame, burst.iq)
         with st._lock:
             if frame is not self.request or st._stop_ev.is_set():
                 return

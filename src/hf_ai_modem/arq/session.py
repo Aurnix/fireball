@@ -198,6 +198,7 @@ class DaemonConfig:
     packet_token_start: int | None = None  # Repeatable offline tests only
     packet_retry_mcs: int | None = None    # Optional lower rate after a missed receipt
     variable_burst: bool = False           # Shorten the final codeword of a Direct packet
+    combined_burst: bool = False           # Carry the request in the data waveform
 
 
 @dataclass
@@ -226,6 +227,7 @@ class SessionMetrics:
     ack_polls: int = 0
     disconnect_acked: bool = False
     packet_attempts: int = 0
+    packet_combined_attempts: int = 0
     packet_acked: bool = False
     packet_duplicates: int = 0
     mcs_history: list[int] = field(default_factory=list)
@@ -359,6 +361,8 @@ class FireballDaemon:
         self._packet = None
         if self.cfg.variable_burst and not self.cfg.packet_mode:
             raise ValueError("Variable bursts require packet_mode=True")
+        if self.cfg.combined_burst and not self.cfg.variable_burst:
+            raise ValueError("Combined bursts require variable_burst=True and packet_mode=True")
         if self.cfg.packet_mode:
             from .packet_link import PacketLink
 
@@ -366,6 +370,7 @@ class FireballDaemon:
                 raise ValueError("Direct packets require 2400 Hz and use_l4=False")
             self._packet = PacketLink(self)
             self._detector.set_fast_control(True)
+            self._detector.set_combined_packets(self.cfg.callsign)
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._rx_chunk_samples = max(
@@ -449,6 +454,8 @@ class FireballDaemon:
                 "packet_acked": self.metrics.packet_acked,
                 "packet_duplicates": self.metrics.packet_duplicates,
                 "variable_burst": self.cfg.variable_burst,
+                "combined_burst": self.cfg.combined_burst,
+                "packet_combined_attempts": self.metrics.packet_combined_attempts,
                 "packet_block_history": list(self.metrics.packet_block_history),
                 "tx_buffer_bytes": queued,
                 "tx_app_bytes": self.metrics.tx_app_bytes,
@@ -521,6 +528,8 @@ class FireballDaemon:
     def set_callsign(self, callsign: str) -> None:
         with self._lock:
             self.cfg.callsign = callsign.strip().upper()
+            if self._packet:
+                self._detector.set_combined_packets(self.cfg.callsign)
 
     def set_bandwidth(self, bw_hz: int) -> None:
         if self._packet and bw_hz != 2400:
