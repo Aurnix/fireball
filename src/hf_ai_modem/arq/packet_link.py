@@ -13,6 +13,7 @@ import numpy as np
 
 from . import packet
 from .frames import (
+    COMPACT_RECEIPT_PROFILE, COMPACT_RECEIPT_SECONDS, decode_compact_receipt, encode_compact_receipt,
     FAST_CONTROL_BLOCKS, FAST_CONTROL_PROFILE, ControlFrame, ControlFrameType,
     decode_control_burst, encode_control_burst,
 )
@@ -29,7 +30,7 @@ class _Flight:
     requests: tuple[ControlFrame, ...]
     combined_attempts: int
     # Only receipts for a waveform actually sent may confirm this delivery.
-    receipts: dict[ControlFrame, int] = field(default_factory=dict)
+    receipts: dict[ControlFrame | tuple[int, int], int] = field(default_factory=dict)
     encoded: tuple[ControlFrame, bool] | None = None
     iq: np.ndarray | None = None
     deadline: float = 0.0
@@ -60,6 +61,7 @@ class PacketLink:
             self.flight = None
         self.request = None
         self.station._detector.set_expected_data(None, None)
+        self.station._detector.set_compact_receipts(False)
 
     def _requests(self, peer: str, size: int, mcs: int, attempts: int) -> tuple[ControlFrame, ...]:
         """Validate all rates before keying, but only encode a retry when needed."""
@@ -75,7 +77,8 @@ class PacketLink:
                 which = "retry " if rate != mcs else ""
                 raise ValueError(f"Direct packet exceeds {capacity * 5} bytes at {which}MCS {rate}")
             blocks = packet.plan_blocks(rate, size) if shorten else None
-            return packet.make_request(cfg.callsign, peer, self._token, rate, slots, blocks=blocks)
+            return packet.make_request(cfg.callsign, peer, self._token, rate, slots, blocks=blocks,
+                                       compact_receipt=shorten and cfg.compact_receipt)
 
         first = request(mcs, cfg.variable_burst)
         if attempts == 1:
@@ -98,6 +101,10 @@ class PacketLink:
             raise ValueError("Direct packets require a 2.4 kHz MCS from 3 to 10")
         if type(attempts) is not int or not 1 <= attempts <= 5:
             raise ValueError("Choose 1 to 5 attempts")
+        if st.cfg.compact_receipt and not (st.cfg.variable_burst and st.cfg.combined_burst):
+            raise ValueError("Compact receipts require variable and combined bursts")
+        if not isfinite(st.cfg.turnaround_s) or not 0 <= st.cfg.turnaround_s <= 5:
+            raise ValueError("Packet turnaround must be between 0 and 5 seconds")
         if not isfinite(st.cfg.ack_timeout_s) or not 0 < st.cfg.ack_timeout_s <= 30:
             raise ValueError("Packet receipt timeout must be positive and at most 30 s")
         with st._lock:
@@ -180,7 +187,14 @@ class PacketLink:
                 m.tx_control_bursts += 1
                 m.fast_controls += 1
             m.tx_subframes_sent += slots
-            tx.receipts[packet.make_receipt(frame, tx.payload)] = slots
+            ack = packet.make_receipt(frame, tx.payload)
+            if packet.wants_compact_receipt(frame):
+                # The CRC covers the serialized request (including both calls,
+                # receipt mode and geometry) and the exact delivered bytes.
+                tx.receipts[(ack.seq, ack.receipt_crc)] = slots
+                st._detector.set_compact_receipts(True)
+            else:
+                tx.receipts[ack] = slots
             tx.deadline = monotonic() + st.cfg.ack_timeout_s
 
     def receive(self, burst: DetectedBurst) -> None:
@@ -190,6 +204,12 @@ class PacketLink:
         if burst.packet_header is not None:
             with self.station._lock:
                 self._header(burst.packet_header, combined=True)
+            return
+        if burst.profile_name == COMPACT_RECEIPT_PROFILE.name:
+            compact = decode_compact_receipt(burst.iq)
+            if compact is not None:
+                with self.station._lock:
+                    self._receipt(compact)
             return
         if burst.profile_name != FAST_CONTROL_PROFILE.name:
             return
@@ -202,7 +222,7 @@ class PacketLink:
             elif packet.is_packet_request(frame):
                 self._header(frame)
 
-    def _receipt(self, frame: ControlFrame) -> None:
+    def _receipt(self, frame: ControlFrame | tuple[int, int]) -> None:
         from .session import _burst_seconds
 
         st = self.station
@@ -210,22 +230,30 @@ class PacketLink:
         if tx is None or frame not in tx.receipts:
             return
         m = st.metrics
-        m.air_rx_s += _burst_seconds(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
+        m.packet_compact_acked = isinstance(frame, tuple)
+        if m.packet_compact_acked:
+            m.air_rx_s += COMPACT_RECEIPT_SECONDS
+        else:
+            m.air_rx_s += _burst_seconds(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
+            m.fast_controls += 1
         if st.cfg.simulated_turnaround:
             m.air_turnaround_s += st.cfg.turnaround_s / 2
         m.rx_control_bursts += 1
-        m.fast_controls += 1
         m.tx_subframes_acked = tx.receipts[frame]
         m.packet_acked = tx.acked = True
         m.disconnected_mono = monotonic()
         self.flight = None
+        st._detector.set_compact_receipts(False)
         tx.done.set()
-        st._emit("PACKET_ACK", peer=frame.src_call, attempts=m.packet_attempts)
+        st._emit("PACKET_ACK", peer=tx.requests[0].dst_call, attempts=m.packet_attempts,
+                 compact=m.packet_compact_acked)
 
     def _header(self, frame: ControlFrame, *, combined: bool = False) -> None:
         from .session import _burst_seconds
 
         st = self.station
+        if packet.wants_compact_receipt(frame) and not combined:
+            return
         if (self.flight or frame.dst_call != st.cfg.callsign or not frame.src_call
                 or frame.src_call == st.cfg.callsign or st._max_mcs < 10):
             return
@@ -302,9 +330,16 @@ class PacketLink:
                 m.rx_wire_bytes += len(data)
                 st._rx_decode_queue.put((data, False))
             # A retry with identical bytes gets a fresh receipt, no new delivery.
-            self._send_receipt(ack)
+            if packet.wants_compact_receipt(frame):
+                self._send_receipt(ack, compact=True)
+            else:
+                self._send_receipt(ack)
 
-    def _send_receipt(self, ack: ControlFrame) -> None:
+    def _send_receipt(self, ack: ControlFrame, *, compact: bool = False) -> None:
         st = self.station
-        if st._transmit_iq(encode_control_burst(ack, fast=True), is_control=True):
-            st.metrics.fast_controls += 1
+        iq = encode_compact_receipt(ack) if compact else encode_control_burst(ack, fast=True)
+        if st._transmit_iq(iq, is_control=True):
+            if compact:
+                st.metrics.packet_compact_receipts += 1
+            else:
+                st.metrics.fast_controls += 1

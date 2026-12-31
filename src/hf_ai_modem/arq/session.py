@@ -199,6 +199,7 @@ class DaemonConfig:
     packet_retry_mcs: int | None = None    # Optional lower rate after a missed receipt
     variable_burst: bool = False           # Shorten the final codeword of a Direct packet
     combined_burst: bool = False           # Carry the request in the data waveform
+    compact_receipt: bool = False          # Request a one-block receipt on combined attempts
 
 
 @dataclass
@@ -228,6 +229,8 @@ class SessionMetrics:
     disconnect_acked: bool = False
     packet_attempts: int = 0
     packet_combined_attempts: int = 0
+    packet_compact_receipts: int = 0       # Transmitted by the receiving station
+    packet_compact_acked: bool = False     # Accepted at the sending station
     packet_acked: bool = False
     packet_duplicates: int = 0
     mcs_history: list[int] = field(default_factory=list)
@@ -359,6 +362,8 @@ class FireballDaemon:
         # Metrics & thread lifecycle
         self.metrics = SessionMetrics()
         self._packet = None
+        if self.cfg.compact_receipt and not self.cfg.combined_burst:
+            raise ValueError("Compact receipts require combined_burst=True")
         if self.cfg.variable_burst and not self.cfg.packet_mode:
             raise ValueError("Variable bursts require packet_mode=True")
         if self.cfg.combined_burst and not self.cfg.variable_burst:
@@ -456,6 +461,10 @@ class FireballDaemon:
                 "variable_burst": self.cfg.variable_burst,
                 "combined_burst": self.cfg.combined_burst,
                 "packet_combined_attempts": self.metrics.packet_combined_attempts,
+                "compact_receipt": self.cfg.compact_receipt,
+                "packet_compact_receipts": self.metrics.packet_compact_receipts,
+                "packet_compact_acked": self.metrics.packet_compact_acked,
+                "turnaround_s": self.cfg.turnaround_s,
                 "packet_block_history": list(self.metrics.packet_block_history),
                 "tx_buffer_bytes": queued,
                 "tx_app_bytes": self.metrics.tx_app_bytes,

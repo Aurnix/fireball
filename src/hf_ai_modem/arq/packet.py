@@ -37,6 +37,10 @@ _PROFILE = SCFDE_PROFILES["scfde_2400"]
 _BLOCKS = _PROFILE.blocks_per_subframe
 _MIN_BLOCKS = 4
 _MAX_SLOTS = 5
+# Both geometry encodings fit in seven bits (max 0x4a or 95). The wire
+# uses a signed byte, so setting its high bit subtracts 128.
+# Older receivers reject the flagged geometry and can hear the final retry.
+_COMPACT_RECEIPT = 0x80
 _SLOT = struct.Struct("!HBB")  # token, zero-based slot index, total slots
 _GAP_SAMPLES = round(0.080 * BASEBAND_FS_HZ)
 HEADER_SECONDS = 0.300 + _GAP_SAMPLES / BASEBAND_FS_HZ
@@ -99,8 +103,13 @@ def is_packet_request(frame: ControlFrame) -> bool:
             ControlFrameType.PACKET_MCS3 <= frame.frame_type <= ControlFrameType.PACKET_MCS10)
 
 
+def wants_compact_receipt(frame: ControlFrame) -> bool:
+    return is_packet_request(frame) and frame.cap_mcs < 0
+
+
 def make_request(
-    src: str, dst: str, token: int, mcs: int, slots: int, *, blocks: int | None = None
+    src: str, dst: str, token: int, mcs: int, slots: int, *, blocks: int | None = None,
+    compact_receipt: bool = False,
 ) -> ControlFrame:
     """Encode a caller-supplied 16-bit nonce and burst geometry in an addressed request."""
     _validate_mode(mcs, slots)
@@ -123,7 +132,7 @@ def make_request(
         flags=token & 0xFF,
         src_call=src.strip().upper(),
         dst_call=dst.strip().upper(),
-        cap_mcs=geometry,
+        cap_mcs=geometry - (_COMPACT_RECEIPT if compact_receipt else 0),
     )
     parse_request(frame)
     return frame
@@ -138,13 +147,16 @@ def _parse(frame: ControlFrame) -> tuple[int, int, tuple[int, ...]]:
         if not call.strip():
             raise ValueError("Packet source and destination are required")
         pack_callsign(call)
+    if type(frame.cap_mcs) is not int or not -128 <= frame.cap_mcs <= 127:
+        raise ValueError("Invalid packet geometry byte")
+    geometry = frame.cap_mcs & 0x7f
     if frame.frame_type == ControlFrameType.PACKET_REQ:
-        mcs, slots = frame.cap_mcs & 15, (frame.cap_mcs >> 4) + 1
+        mcs, slots = geometry & 15, (geometry >> 4) + 1
         _validate_mode(mcs, slots)
         lengths = (_BLOCKS,) * slots
     else:
         mcs = 3 + frame.frame_type - ControlFrameType.PACKET_MCS3
-        lengths = _slot_blocks(frame.cap_mcs)
+        lengths = _slot_blocks(geometry)
         if lengths[-1] == _BLOCKS:
             raise ValueError("Full slots must use PACKET_REQ")
     return (frame.session_id << 8) | frame.flags, mcs, lengths
@@ -211,6 +223,8 @@ def _encode_data_bits(frame: ControlFrame, payload: bytes) -> tuple[int, np.ndar
 
 def encode_packet(frame: ControlFrame, payload: bytes) -> np.ndarray:
     """Build a continuous 9.6 kHz IQ transmission with one header and one data preamble."""
+    if wants_compact_receipt(frame):
+        raise ValueError("Compact receipts require a combined burst")
     mcs, bits = _encode_data_bits(frame, payload)
     mode = MCS_TABLE[mcs]
     data, _ = sc_fde_tx_burst(

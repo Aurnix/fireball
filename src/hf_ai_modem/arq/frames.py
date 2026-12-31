@@ -75,6 +75,18 @@ COMBINED_PROFILE = replace(
     SCFDE_PROFILES["scfde_2400"], name="scfde_2400_combined", preamble_half_len=72
 )
 
+# One QPSK block with a distinct 48-symbol PN-Chu pair. A longer RRC
+# truncation span keeps the packet at exactly 288 symbols (150 ms).
+COMPACT_RECEIPT_PROFILE = replace(
+    SCFDE_PROFILES["scfde_2400"],
+    name="scfde_2400_receipt",
+    preamble_half_len=48,
+    blocks_per_subframe=1,
+    rrc_span_syms=28,
+)
+COMPACT_RECEIPT_SECONDS = 288 / COMPACT_RECEIPT_PROFILE.fs_sym
+_RECEIPT_BODY = struct.Struct("!HI")  # request token, CRC32 of packed request + delivered bytes
+
 
 def resolve_arq_profile(profile: SCFDEProfile | str) -> SCFDEProfile:
     """Resolve detected ARQ waveforms without registering additional data MCSs."""
@@ -82,6 +94,8 @@ def resolve_arq_profile(profile: SCFDEProfile | str) -> SCFDEProfile:
         return FAST_CONTROL_PROFILE
     if profile == COMBINED_PROFILE.name:
         return COMBINED_PROFILE
+    if profile == COMPACT_RECEIPT_PROFILE.name:
+        return COMPACT_RECEIPT_PROFILE
     return resolve_scfde_profile(profile)
 
 
@@ -298,6 +312,53 @@ def _encode_control_bits(frame: ControlFrame, *, fast: bool) -> np.ndarray:
     info_bits = unpack_bits_msb(payload + struct.pack("!H", crc), CONTROL_K_BITS)
     coded = _get_control_ldpc(fast).encode(info_bits, rv=0)
     return interleave_bits(coded)
+
+
+@lru_cache(maxsize=1)
+def _receipt_ldpc() -> NRBG2LDPC:
+    return NRBG2LDPC((_RECEIPT_BODY.size + CONTROL_CRC_BYTES) * 8, 2 * COMPACT_RECEIPT_PROFILE.data_syms)
+
+
+def encode_compact_receipt(ack: ControlFrame) -> np.ndarray:
+    """Encode a Direct receipt's complete token and CRC32 in a single QPSK block."""
+    if ack.frame_type != ControlFrameType.PACKET_ACK:
+        raise ValueError("Compact receipts require a PACKET_ACK")
+    if not 0 <= ack.seq <= 0xFFFF or not 0 <= ack.receipt_crc <= 0xFFFFFFFF:
+        raise ValueError("Compact receipt requires a 16-bit token and a 32-bit receipt CRC")
+    body = _RECEIPT_BODY.pack(ack.seq, ack.receipt_crc)
+    ldpc = _receipt_ldpc()
+    info = unpack_bits_msb(body + struct.pack("!H", crc16_ccitt(body)), ldpc.k_bits)
+    coded = interleave_bits(ldpc.encode(info, rv=0))
+    iq, _ = sc_fde_tx_burst(coded, "pi/4-QPSK", profile=COMPACT_RECEIPT_PROFILE)
+    return iq
+
+
+def _check_receipt_crc(bits: np.ndarray) -> bool:
+    raw = pack_bits_msb(bits)
+    return crc16_ccitt(raw[:-2]) == int.from_bytes(raw[-2:], "big")
+
+
+def decode_compact_receipt(iq: np.ndarray) -> tuple[int, int] | None:
+    """Blindly recover (token, receipt CRC32) for comparison with an outstanding request."""
+    profile = COMPACT_RECEIPT_PROFILE
+    minimum = (2 * profile.preamble_half_len + profile.block_syms + profile.uw_syms) * profile.sps
+    if len(iq) < minimum or not np.all(np.isfinite(iq)) or not np.any(iq):
+        return None
+    ldpc = _receipt_ldpc()
+    try:
+        llrs, _ = rx_demod_scfde_burst(
+            iq, "pi/4-QPSK", n_blocks=1, n_coded_bits=ldpc.n_tx,
+            profile=profile, known_noise_var=None, coherent_uw=True,
+        )
+        info, ok = ldpc.decode(
+            deinterleave_llrs(llrs), rv=0, max_iter=150,
+            osd_order=2, crc_check=_check_receipt_crc,
+        )
+    except ValueError:
+        return None
+    if not ok:
+        return None
+    return _RECEIPT_BODY.unpack_from(pack_bits_msb(info))
 
 
 def encode_control_burst(frame: ControlFrame, *, fast: bool = False) -> np.ndarray:

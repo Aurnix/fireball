@@ -15,7 +15,7 @@ python benchmarks/bench_combined.py --case 20:10:190 --channel good --retry-mcs 
 python -m pytest tests/test_combined_phy.py tests/test_combined_detector.py tests/test_combined_cli.py tests/test_variable_link.py
 ```
 
-In Skywave choose **Dispatch → Fireball → Direct packet → Variable burst → Combined burst → Compare with Variable**. The paired trial pins the same WX2 bytes and modulation for both runs.
+In Skywave choose **Dispatch → Fireball → Direct packet → Combined burst → Compare with Variable**. The paired trial pins the same WX2 bytes and modulation for both runs. For a shorter reply, see [Compact receipts](COMPACT_RECEIPT.md).
 
 ## What changed on the wire
 

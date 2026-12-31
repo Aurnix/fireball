@@ -8,6 +8,7 @@ import numpy as np
 from scipy.signal import lfilter
 
 from hf_ai_modem.arq.frames import (
+    COMPACT_RECEIPT_PROFILE,
     ControlFrame,
     CONTROL_BLOCKS,
     CONTROL_PROFILE,
@@ -186,6 +187,15 @@ class _ProfileWatcher:
         best_rho2 = float(rho2.flat[idx])
         if best_rho2 < self.rho2_thresh:
             return False, d_peak_global, best_cfo, best_rho2
+        if self.profile == COMPACT_RECEIPT_PROFILE:
+            # A noise trigger one half early can correlate with a single
+            # repetition and truncate the only data block. Require coherent
+            # contributions from both halves before starting a capture.
+            symbols = seg[best_off : best_off + 2 * self.L : self.sps]
+            halves = (symbols * refs[alias]).reshape(2, self.half_len).sum(axis=1)
+            a, b = np.abs(halves)
+            if min(a, b) < 0.35 * max(a, b):
+                return False, d_peak_global, best_cfo, best_rho2
 
         # Check normalized coherent correlation AND peak-to-median ratio
         rho_amp = np.sqrt(rho2[:, :, alias])
@@ -352,29 +362,35 @@ class StreamingPreambleDetector:
         )
         self._data_watcher: _ProfileWatcher | None = None
         self._fast_watcher: _ProfileWatcher | None = None
+        self._receipt_watcher: _ProfileWatcher | None = None
         self._combined_watcher: _ProfileWatcher | None = None
         self._packet_call: str | None = None
         self._raw_buf = np.zeros(0, dtype=np.complex64)
         self._raw_base = 0
         self._raw_end = 0
 
+    def _arm_control_watcher(self, profile: SCFDEProfile, blocks: int) -> _ProfileWatcher:
+        watcher = _ProfileWatcher(
+            profile, blocks, is_control=True, fs_hz=self.fs_hz,
+            max_cfo_hz=self.max_cfo_hz, sc_thresh=self.sc_thresh_control,
+            rho2_thresh=self.rho2_thresh, p2m_thresh=self.p2m_thresh,
+        )
+        watcher.mf_base = watcher.scan_pos = watcher.cooldown_until = self._raw_end
+        return watcher
+
     def set_fast_control(self, enabled: bool) -> None:
         """Independently arm short 2.4 kHz replies without disturbing ongoing captures."""
         if not enabled:
             self._fast_watcher = None
         elif self._fast_watcher is None:
-            watcher = _ProfileWatcher(
-                FAST_CONTROL_PROFILE,
-                FAST_CONTROL_BLOCKS,
-                is_control=True,
-                fs_hz=self.fs_hz,
-                max_cfo_hz=self.max_cfo_hz,
-                sc_thresh=self.sc_thresh_control,
-                rho2_thresh=self.rho2_thresh,
-                p2m_thresh=self.p2m_thresh,
-            )
-            watcher.mf_base = watcher.scan_pos = watcher.cooldown_until = self._raw_end
-            self._fast_watcher = watcher
+            self._fast_watcher = self._arm_control_watcher(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
+
+    def set_compact_receipts(self, enabled: bool) -> None:
+        """Independently arm the one-block receipt watcher while a receipt is expected."""
+        if not enabled:
+            self._receipt_watcher = None
+        elif self._receipt_watcher is None:
+            self._receipt_watcher = self._arm_control_watcher(COMPACT_RECEIPT_PROFILE, 1)
 
     def set_combined_packets(self, callsign: str | None) -> None:
         """Listen for self-describing Direct bursts only on packet stations."""
@@ -430,8 +446,8 @@ class StreamingPreambleDetector:
             watcher.reset()
 
     def _watchers(self) -> list[_ProfileWatcher]:
-        return [w for w in (self._ctrl_watcher, self._fast_watcher, self._data_watcher,
-                            self._combined_watcher) if w is not None]
+        return [w for w in (self._ctrl_watcher, self._fast_watcher, self._receipt_watcher,
+                            self._data_watcher, self._combined_watcher) if w is not None]
 
     def _extract_burst(self, w: _ProfileWatcher) -> DetectedBurst | None:
         cap = w.pending

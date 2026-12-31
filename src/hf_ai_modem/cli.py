@@ -14,10 +14,12 @@ import time
 import numpy as np
 
 from hf_ai_modem.arq import packet
+from hf_ai_modem.arq.frames import COMPACT_RECEIPT_SECONDS, FAST_CONTROL_BLOCKS, FAST_CONTROL_PROFILE
 from hf_ai_modem.arq.session import (
     DaemonConfig,
     FireballDaemon,
     SessionMetrics,
+    _burst_seconds,
     load_default_l4_codec,
     load_default_neural_rx,
 )
@@ -331,6 +333,11 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         raise ValueError("Channel parameters must be finite")
     if args.retry_mcs is not None and not args.packet:
         raise ValueError("--retry-mcs requires --packet")
+    if args.compact_receipt and not args.combined_burst:
+        raise ValueError("--compact-receipt requires --combined-burst")
+    if args.turnaround_ms is not None and (not args.packet or type(args.turnaround_ms) is not int
+                                           or not 0 <= args.turnaround_ms <= 5000):
+        raise ValueError("--turnaround-ms requires --packet and an integer from 0 to 5000")
     if args.combined_burst and not (args.packet and args.variable_burst):
         raise ValueError("--combined-burst requires --packet and --variable-burst")
     if args.variable_burst and not args.packet:
@@ -364,7 +371,10 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
     )
     if args.packet:
         settings.update(packet_mode=True, variable_burst=args.variable_burst, combined_burst=args.combined_burst,
+                        compact_receipt=args.compact_receipt,
                         packet_token_start=args.seed & 0xFFFF, packet_retry_mcs=args.retry_mcs, ack_timeout_s=2.5)
+        if args.turnaround_ms is not None:
+            settings["turnaround_s"] = args.turnaround_ms / 1000
     cfg_a = DaemonConfig(callsign=args.call_a, **settings)
     cfg_b = DaemonConfig(callsign=args.call_b, **settings)
 
@@ -427,16 +437,27 @@ def run_session(args: argparse.Namespace, messages: Sequence[bytes]) -> dict:
         # on air, even when the sender could not decode an earlier reply.
         peer = st_b.metrics
         receipts = peer.tx_control_bursts
-        # The sender accepts exactly one receipt. The peer may have sent
-        # more copies of that same length before the final ACK was decoded.
+        # Count actual peer transmissions. A missed compact reply and the
+        # legacy fallback reply have different lengths, even for identical bytes.
+        compact = peer.packet_compact_receipts
+        requested = m.packet_combined_attempts if args.compact_receipt else 0
+        ordinary_s = _burst_seconds(FAST_CONTROL_PROFILE, FAST_CONTROL_BLOCKS)
+        receipt_saved = compact * (ordinary_s - COMPACT_RECEIPT_SECONDS)
+        accepted_s = COMPACT_RECEIPT_SECONDS if m.packet_compact_acked else ordinary_s
         if not (1 <= receipts <= m.packet_attempts and m.rx_control_bursts == 1
-                and m.fast_controls == m.tx_control_bursts + 1 and m.air_rx_s > 0
-                and math.isclose(peer.air_tx_s, receipts * m.air_rx_s, abs_tol=1e-9)):
+                and int(m.packet_compact_acked) <= compact <= requested
+                and int(not m.packet_compact_acked) <= receipts - compact <= m.packet_attempts - requested
+                and m.fast_controls == m.tx_control_bursts + int(not m.packet_compact_acked)
+                and math.isclose(m.air_rx_s, accepted_s, abs_tol=1e-9)
+                and math.isclose(peer.air_tx_s, receipts * ordinary_s - receipt_saved, abs_tol=1e-9)):
             raise RuntimeError("Inconsistent packet receipt accounting")
         control_s = m.air_tx_s - data_s + peer.air_tx_s
         turns = (m.packet_attempts + receipts) * cfg_a.turnaround_s / 2
         seconds = data_s + control_s + turns
         result.update(packet_receipts_sent=receipts, packet_duplicates=peer.packet_duplicates,
+                      compact_receipt=args.compact_receipt, packet_compact_receipts=compact,
+                      packet_compact_acked=m.packet_compact_acked, packet_receipt_saved_s=receipt_saved,
+                      turnaround_ms=round(cfg_a.turnaround_s * 1000),
                       control_s=control_s, turnaround_s=turns, seconds=seconds,
                       raw_bps=8 * wire_n / seconds, effective_bps=8 * app_bytes / seconds)
         result.update(_packet_block_report(args, m))
@@ -465,6 +486,10 @@ def _cmd_loopback(args: argparse.Namespace) -> int:
         if result["combined_burst"]:
             print(f"  Combined attempts: {result['packet_combined_attempts']} | "
                   f"Header airtime saved: {result['packet_header_saved_s']:.3f} s")
+        print(f"  Receipts: {result['packet_compact_receipts']} compact of {result['packet_receipts_sent']} | "
+              f"Receipt airtime saved: {result['packet_receipt_saved_s']:.3f} s")
+        print(f"  Modeled turnaround per exchange: {result['turnaround_ms']} ms | "
+              f"Total turns: {result['turnaround_s']:.3f} s")
         print(f"  Simulated airtime including receipt and turnaround: {result['seconds']:.3f} s")
         print(f"  Packet net: {result['raw_bps']:,.1f} bps RAW")
         return 0
@@ -534,6 +559,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--variable-burst", action="store_true",
                      help="With --packet, shorten the final slot to fit the data. The third attempt uses "
                           "full slots at the retry MCS if configured, otherwise at the initial MCS.")
+    p_l.add_argument("--compact-receipt", action="store_true",
+                     help="With --combined-burst request a one-block verified receipt. "
+                          "The final full-slot retry uses the original receipt.")
+    p_l.add_argument("--turnaround-ms", type=int, metavar="MS",
+                     help="Model 0..5000 ms total switching time per Direct exchange (default 550). "
+                          "Simulation accounting only. Does not change PTT timing.")
     p_l.add_argument("--combined-burst", action="store_true",
                      help="With --packet --variable-burst, combine header and data under one preamble. "
                           "A third attempt uses a separate header and full slots.")
