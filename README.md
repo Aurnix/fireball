@@ -1,5 +1,7 @@
 # Fireball
 
+**[Fireball Network](NETWORK.md)** adds persistent callsign mail, direct messages, public channels, attachments and destination receipts. Start with two local stations, then try [resumable HF](NETWORK_RESUME.md), [wideband IQ](docs/WIDEBAND.md), a [folder courier](NODE.md) or a [trusted IP mailbox](NETWORK_SERVER.md). The Network guide includes a complete offline exercise, Skywave setup notes and benchmark commands. No L4 weights or mail account are required.
+
 **Experimental airtime branch** · [Fast controls, loss recovery and reproducible benchmarks](AIRTIME.md). Use `loopback --fast-control --no-l4 --json` to try the simulated link. Standard controls remain the default.
 
 For a single short payload, [Direct packet](DIRECT_PACKET.md) combines the address and data in one transmission and requests one receipt. Try `python -m hf_ai_modem.cli loopback --packet --no-l4 --snr 20 --fixed-mcs 10 --payload-bytes 938 --json`. This experimental CLI mode runs in software loopback only.

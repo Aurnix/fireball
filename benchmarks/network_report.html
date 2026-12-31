@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Fireball Network • Airtime measurements</title>
+<style>
+:root{--ink:#102a35;--gray:#526b72;--bg:#f3f5f0;--line:#d5e0dc;--ink2:#09252f;--accent:#006c60;--sea:#198570;--aqua:#70e7ba;--blue:#80b4ff;--coral:#ff9f6d;--mono:"Cascadia Mono","SFMono-Regular",Consolas,monospace;font:16px/1.55 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);color-scheme:light}
+*{box-sizing:border-box}
+html{scroll-padding-top:20px}
+body,h1,h2,h3,p,figure,dl,dd{margin:0}
+body{font-variant-numeric:tabular-nums}
+header,main,footer{margin:auto;width:min(1110px,92%)}
+header,nav,.brand,.keys,.spread,.opts,.signal,.readout,.rowlabel,.end,.scale{display:flex;align-items:center}
+header,.spread,.rowlabel,.end{justify-content:space-between;gap:16px}
+header{padding:28px 2px;flex-wrap:wrap}
+.brand{gap:12px;font-size:19px;font-weight:750;letter-spacing:-.045em}
+.brand svg{color:var(--accent);width:35px}
+.brand span{font-weight:450;color:var(--gray)}
+nav{gap:22px}
+a,button,select,summary{font:inherit;color:inherit;cursor:pointer}
+a{font-size:.87rem;text-decoration:none;font-weight:620}
+a:hover,a:focus-visible{text-decoration:underline;text-underline-offset:4px}
+:focus-visible{outline:3px solid #3482fd;outline-offset:3px}
+main{display:grid;gap:20px}
+section,article{border:1px solid var(--line);border-radius:18px;background:white;padding:clamp(20px,3.4vw,40px);min-width:0}
+main>*{min-width:0}
+section>p,article>p{margin-top:9px;color:var(--gray);max-width:73ch}
+h1,h2,h3{font-weight:680;line-height:1.14;letter-spacing:-.04em;text-wrap:balance}
+h1{font-size:clamp(2.2rem,5vw,4.4rem);margin-top:20px;letter-spacing:-.054em}
+h1 strong{color:var(--aqua);font-weight:700;white-space:nowrap}
+h2{font-size:clamp(1.6rem,3vw,2.15rem)}
+h3{font-size:1.13rem;letter-spacing:-.02em}
+.eyebrow{font:650 .76rem/1.5 var(--mono);letter-spacing:.12em;text-transform:uppercase;margin-bottom:11px;color:var(--accent);display:flex;gap:11px;align-items:center}
+.eyebrow::before{content:"";width:20px;height:2px;background:currentColor;display:block}
+.hero{background-color:var(--ink2);border-color:var(--ink2);color:#f7fff9;overflow:hidden}
+.hero p{color:#bed2d5}
+.hero .eyebrow{margin:0;color:var(--aqua)}
+.hero .description{font-size:1.05rem;max-width:80ch}
+.hero .spread{flex-wrap:wrap}
+.badge{display:flex;align-items:center;gap:8px;font:600 .75rem/1.5 var(--mono);letter-spacing:.03em;color:#c9dedb}
+.badge i{background:var(--aqua);width:8px;height:8px;border-radius:50%;box-shadow:0 0 0 4px #70e7ba16;display:inline-block}
+.opts{gap:16px;flex-wrap:wrap;margin-top:26px}
+.group{padding:4px;background:#e8efeb;display:flex;align-items:center;border-radius:9px;gap:3px}
+.group button,button.download,.selector{border:0;border-radius:6px;font-size:.86rem;padding:8px 15px;background:transparent;font-weight:600}
+.group button[aria-pressed=true]{background:var(--accent);color:white}
+.group button:hover{box-shadow:0 0 0 1px currentColor}
+.hero .group{background:#1a3c46}
+.hero .group button[aria-pressed=true]{background:var(--aqua);color:var(--ink2)}
+.hero .group button:not([aria-pressed=true]){color:#d4e6e4}
+label,.input-label{font-size:.84rem;font-weight:550;color:var(--gray)}
+.hero .input-label{color:#c6dcdf}
+.chart-grid{display:grid;grid-template-columns:minmax(0,2.08fr) minmax(185px,1fr);gap:clamp(23px,4vw,60px);margin-top:28px;border-top:1px solid #335059;padding-top:27px}
+.keys{gap:10px 19px;flex-wrap:wrap;color:#bfd7db;font-size:.83rem}
+.keys span{display:inline-flex;align-items:center;gap:6px}
+.keys i,.legend-dot{display:inline-block;width:10px;height:10px;border-radius:3px}
+.tx{background:var(--aqua)}.ack{background:var(--blue)}.turn{background:var(--coral)}
+.bar{display:flex;background:#1a3b45;border-radius:6px;height:21px;overflow:hidden;margin:9px 0 6px}
+.bar i{display:block;min-width:1px}
+.rowlabel{margin:20px 0 0;line-height:1.25;font-weight:620}
+.rowlabel strong{font:600 1.12rem var(--mono)}
+.small,small{font-size:.81rem;line-height:1.5}
+.small{color:var(--gray)}
+.hero .small{color:#b3cbd0}
+.big{font-size:clamp(2.8rem,5vw,4rem);color:var(--aqua);letter-spacing:-.065em;font-weight:650;line-height:1.1}
+#gain p{font-size:.93rem}
+#gain .summary{margin:15px 0 0;border-top:1px solid #335059;padding-top:14px}
+details{margin-top:22px;border-top:1px solid var(--line);padding-top:17px}
+.hero details{border-color:#335059}
+summary{font-size:.89rem;font-weight:620}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.split article{display:flex;flex-direction:column;align-items:start}
+.split article>p{font-size:.93rem}
+.split h2{font-size:clamp(1.5rem,2.6vw,2rem)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);margin:25px 0 10px;width:100%;gap:12px}
+.stats div{border-top:3px solid #88cdbd;padding-top:10px}
+.stats dt{font-size:.79rem;color:var(--gray)}
+.stats dd{font-size:clamp(1.22rem,2vw,1.6rem);font-weight:670;letter-spacing:-.04em;margin:2px 0}
+.stats dd small{font-size:.7rem;color:var(--gray);letter-spacing:0}
+.split .small{font-size:.82rem}
+.readout{width:100%;align-items:baseline;gap:10px;margin-top:17px}
+.readout strong{font-size:2.25rem;font-weight:660;letter-spacing:-.06em;color:var(--accent)}
+.readout span{font-size:.91rem;font-weight:600;color:var(--gray)}
+.selector{border:1px solid var(--line);background:#f5f8f5;margin:16px 0 0;max-width:100%;padding-inline:10px}
+table{border-collapse:collapse;width:100%;font-size:.86rem}
+td,th{padding:10px 12px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:1px}
+th{font-weight:600;font-size:.78rem;color:var(--gray)}
+.hero th{color:#bbd8d9}
+.hero td,.hero th{border-color:#335059}
+.scroller{max-width:100%;width:100%;overflow:auto;min-width:0;margin-top:15px}
+.wide-plot{margin:28px 0 17px;display:grid;gap:12px}
+.rail{display:grid;grid-template-columns:92px 1fr 112px 120px;gap:15px;align-items:center;font-size:.9rem;font-weight:600;text-align:right}
+.rail span:first-child{text-align:left}
+.rail .track{background:#eaf0ed;border-radius:5px;height:18px;overflow:hidden}
+.rail .track i{display:block;min-width:2px;height:100%;border-radius:4px;background:#24786f}
+.rail .actual{color:var(--accent);font-weight:720}
+.rail .absent{color:#79938c;font-weight:400}
+.rail:first-child{font-size:.78rem;color:var(--gray);font-weight:550;border-bottom:1px solid var(--line);padding-bottom:8px}
+.end{margin-top:18px;flex-wrap:wrap}
+.end p{max-width:72ch}
+button.download{border:1px solid #c3d2cc;color:var(--accent)}
+button.download:hover{background:var(--bg)}
+.notes{columns:2;column-gap:40px;font-size:.87rem;color:var(--gray);padding-left:20px}
+.notes li{break-inside:avoid;margin:0 0 9px}
+footer{padding:16px 0 32px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:.8rem;color:var(--gray)}
+@media(max-width:830px){.split{grid-template-columns:1fr}.chart-grid{grid-template-columns:1fr}.hero .big{font-size:2.6rem}#gain{display:grid;grid-template-columns:auto 1fr;gap:6px 20px;align-items:center}#gain .summary{grid-column:1/-1;border-top:0;padding-top:0;margin-top:4px}.opts{gap:8px 12px}.rail{grid-template-columns:70px 1fr 95px 94px;gap:9px}.notes{columns:1}}
+@media(max-width:580px){header,main,footer{width:94%}header{gap:8px;padding:17px 4px}nav{gap:16px}nav a{font-size:.8rem}.hero .badge{display:none}section,article{border-radius:13px;padding:18px}.hero .description,.hero p{font-size:.94rem}.group button{font-size:.8rem;padding:7px 10px}.hero .opts{align-items:flex-start;flex-direction:column}.input-label{font-size:.75rem}.hero .small{font-size:.76rem}.spread{flex-wrap:wrap}.keys{font-size:.74rem;gap:8px 13px}.chart-grid{gap:24px;padding-top:20px;margin-top:19px}.rowlabel{font-size:.86rem}.rowlabel strong{font-size:.96rem}.rail{grid-template-columns:53px 1fr 68px 72px;gap:5px;font-size:.8rem}.rail:first-child{font-size:.67rem;align-items:end}.rail .track{height:12px}.stats{gap:8px}.stats dt{font-size:.73rem}.stats dd{font-size:1.15rem}.stats dd small{font-size:.66rem}h1{font-size:2.22rem}.readout strong{font-size:2rem}.group{max-width:100%}#gain{gap:5px 12px}#gain p{font-size:.85rem}.selector{font-size:.77rem}.eyebrow{font-size:.67rem}.brand{font-size:18px}main,.split{gap:13px}}
+@media print{*{print-color-adjust:exact}nav,button.download{display:none}header,main,footer{width:100%}body{font-size:12px}section,article{break-inside:avoid;padding:18px}.hero .big{font-size:2.5rem}h1{font-size:2.4rem}.scroller{overflow:visible}table{font-size:10px}td,th{padding:6px}th{font-size:9px}}
+</style>
+</head>
+<body>
+<header id="top">
+<div class="brand"><svg viewBox="0 0 48 34" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 17h7l5-10 7 24L28 3l5 20 5-12 3 6h5"/></svg>Fireball <span>Network</span></div>
+<nav aria-label="Report"><a href="#hf">HF</a><a href="#file">Mail &amp; files</a><a href="#wide">Wideband</a><a href="#trials">Trials</a></nav>
+</header>
+<main>
+<section class="hero" id="hf">
+<div class="spread"><div class="eyebrow">01 &nbsp; HF chat · 2.4 kHz · +20 dB</div><div class="badge"><i></i> SOFTWARE LOOPBACK</div></div>
+<h1 id="headline">Confirmed message delivery</h1>
+<p class="description" id="description"></p>
+<div class="opts">
+<div class="group" role="group" aria-label="Message count" id="work"><button data-value="12">12 messages</button><button data-value="32" aria-pressed="true">32 messages</button></div>
+<div class="group" role="group" aria-label="Radio turnaround" id="turn"><button data-value="550" aria-pressed="true">550 ms</button><button data-value="350">350 ms</button></div><span class="input-label">Turnaround per packet</span>
+</div>
+<div class="chart-grid" aria-live="polite">
+<figure><figcaption class="keys"><span><i class="tx"></i>Data bursts</span><span><i class="ack"></i>Link receipts</span><span><i class="turn"></i>Switching</span></figcaption><div id="bars"></div></figure>
+<div id="gain"></div>
+</div>
+<details><summary>See the timing breakdown</summary><div class="scroller" id="hfTable"></div></details>
+</section>
+<div class="split" id="file">
+<article>
+<div class="eyebrow">02 &nbsp; A single email</div>
+<h2>When does delivery count?</h2>
+<p>One check-in goes out. A matching destination receipt comes back. Both transmissions include the modem’s link acknowledgment.</p>
+<div class="readout" id="mailTime"></div><dl class="stats" id="mailParts"></dl>
+<p class="small" id="mailNote"></p>
+</article>
+<article>
+<div class="eyebrow">03 &nbsp; A 4 KiB file · 550 ms</div>
+<h2>Does compression help?</h2>
+<p>Check how the same file size behaves with different content or weaker signal.</p>
+<label>File and signal<br/><select class="selector" id="data"><option value="random4k:20">Pseudorandom bytes · +20 dB</option><option value="repeat4k:20">Repetitive text · +20 dB</option><option value="random4k:10">Pseudorandom bytes · +10 dB</option></select></label>
+<div aria-live="polite"><div class="readout" id="fileRate"></div><p id="fileNote" class="small"></p></div>
+</article>
+</div>
+<section id="wide">
+<div class="eyebrow">04 &nbsp; Wideband · 8 KiB · CP-OFDM</div>
+<h2>How much does bandwidth buy?</h2>
+<p>Each profile sends the same pseudorandom file. The bars measure a single packet. The last column includes addressing and a destination receipt, tested at 1 and 2 MHz.</p>
+<div class="opts"><div class="group" id="conditions" role="group" aria-label="Wideband channel">
+<button data-value="20:awgn" aria-pressed="true">+20 dB noise</button><button data-value="30:awgn">+30 dB noise</button><button data-value="20:multipath">+20 dB multipath</button>
+</div><span class="input-label">Decimal kB/s</span></div>
+<div class="wide-plot" id="wideRows" aria-live="polite"></div>
+<p class="small" id="wideNote"></p>
+</section>
+<section id="trials">
+<div class="eyebrow">05 &nbsp; Sensitivity checks</div>
+<h2 id="verification"></h2>
+<p id="seeds"></p>
+<div class="scroller" id="sweepTable" tabindex="0" role="region" aria-label="Results by signal strength"></div>
+<div class="end"><p class="small">Cells show median confirmed payload rate. Each direction uses a distinct noise seed. The same seed pairs run at every setting. Timing excludes CPU work and timeout waits.</p><button class="download" id="download">Save complete JSON</button></div>
+<details><summary>Methods and limitations</summary>
+<ul class="notes">
+<li>All results use synthetic payloads and software receivers. No station transmitted RF. Real radios, interference and changing paths can alter performance.</li>
+<li>Each network delivery requires a byte match at both stations and a destination receipt. A receipt confirms storage. A person may still be offline.</li>
+<li>HF Direct uses 48 kHz passband audio, variable combined bursts and compact link receipts. The link switches once per exchange of a packet and its acknowledgment. The 350 ms alternative is hypothetical.</li>
+<li>Network rates divide original user bytes by simulated airtime through the return trip. Byte counts include the subject and body for mail, and the complete file before compression. No language model is involved.</li>
+<li>Wideband uses complex baseband IQ with automatic modulation and zero frequency offset. It assumes no radio switching, no return link acknowledgment and no retry. The multipath profile has three fixed taps.</li>
+<li>File sizes use KiB, or 1,024 bytes. A rate of 1 kB/s is 1,000 bytes per second, equivalent to 8,000 bit/s.</li>
+</ul>
+<p id="versions" class="small"></p>
+</details>
+</section>
+<noscript>Enable local JavaScript to compare the simulations, or open the CSV results included with the release.</noscript>
+</main>
+<footer><span>Fireball Network &nbsp; / &nbsp; Skywave &nbsp; · &nbsp; Offline simulation report</span><a href="#top">Back to top ↑</a></footer>
+<script id="source" type="application/json">__VERIFIED_RESULTS__</script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const raw=JSON.parse(el("source").textContent);
+const {cases,sweep}=raw;
+const values=cases.rows;
+const num=(n,d=0)=>n.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const sec=n=>num(n,2)+" s";
+function node(tag,text,cls){
+ const e=document.createElement(tag);
+ if(text!==undefined) e.textContent=text;
+ if(cls) e.className=cls;
+ return e;
+}
+function table(id,headers,rows){
+ const table=node("table"), head=table.createTHead().insertRow();
+ for(const label of headers){let th=node("th",label);th.scope="col";head.append(th)}
+ const body=table.createTBody();
+ for(const row of rows){
+   const line=body.insertRow();
+   for(const item of row)line.insertCell().textContent=item;
+ }
+ el(id).replaceChildren(table);
+}
+function group(id,choose){
+ const buttons=Array.from(el(id).querySelectorAll("button"));
+ buttons.forEach(b=>{
+   if(!b.hasAttribute("aria-pressed"))b.setAttribute("aria-pressed","false");
+   b.onclick=()=>{
+     for(const other of buttons)other.setAttribute("aria-pressed",String(b===other));
+     choose(b.dataset.value);
+   };
+ });
+}
+let count=32, turn=550;
+function chat(){
+ const row=(work,mode="individual")=>values.find(x=>x.profile==="hf"&&x.workload===work&&x.snr_db===20&&x.turnaround_ms===turn&&x.mode===mode);
+ const a=row("dm"+count), b=row("dm"+count,"batch");
+ const pct=100*(a.seconds-b.seconds)/a.seconds;
+ el("headline").replaceChildren(count+" messages in ",node("strong",num(b.seconds,2)+" seconds"),".");
+ el("description").textContent="All "+count+" destination receipts are included. Sending the same "+num(b.payload_bytes)+" bytes of text one message at a time took "+num(a.seconds,2)+" seconds.";
+ const charts=el("bars");charts.replaceChildren();
+ for (const r of [a,b]){
+   const label=node("div",undefined,"rowlabel");
+   label.append(node("span",r===a?"Individual":"Batched"),node("strong",sec(r.seconds)));
+   const rail=node("div",undefined,"bar");
+   for(const [key,cls,hint] of [["tx_s","tx","Bursts"],["link_receipt_s","ack","Link receipts"],["turnaround_s","turn","Switching"]]){
+     const part=node("i",undefined,cls);
+     part.style.width=100*r[key]/a.seconds+"%";
+     part.title=hint+" · "+sec(r[key]);
+     rail.append(part);
+   }
+   charts.append(label,rail,node("div",r.transfers+" transmissions · "+num(r.payload_bps)+" payload bit/s · "+num(r.transport_bytes)+" B at modem","small"));
+ }
+ el("gain").replaceChildren(node("div",num(pct,1)+"%","big"),
+   node("p","less airtime with batching"),
+   node("p","Switching fell from "+num(a.turnaround_s,1)+" to "+sec(b.turnaround_s)+". Batching saved "+sec(a.seconds-b.seconds)+" overall.","summary"));
+ table("hfTable",["Transmission","Bursts","Link receipts","Switching","Total"],[a,b].map(r=>[r===a?"Individual":"Batched",sec(r.tx_s),sec(r.link_receipt_s),sec(r.turnaround_s),sec(r.seconds)]));
+ const m=row("mail");
+ el("mailTime").replaceChildren(node("strong",sec(m.seconds)),node("span","through receipt"));
+ el("mailParts").replaceChildren();
+ for(const [label,val] of [["Forward",m.forward_s],["Return",m.receipt_exchange_s],["Switching¹",m.turnaround_s]]){
+   const part=node("div"),value=node("dd",num(val,2));value.append(node("small"," s"));
+   part.append(node("dt",label),value);el("mailParts").append(part);
+ }
+ el("mailNote").textContent="¹ Included in the two legs. "+m.payload_bytes+" B of text · "+m.forward_wire_bytes+" B outgoing · "+m.receipt_wire_bytes+" B receipt · +20 dB. The "+turn+" ms selection above also applies here.";
+}
+group("work",n=>{count=+n;chat()});
+group("turn",v=>{turn=+v;chat()});
+chat();
+function files(){
+ const [kind,snr]=el("data").value.split(":");
+ const r=values.find(x=>x.workload===kind&&x.snr_db===+snr);
+ el("fileRate").replaceChildren(node("strong",num(r.payload_bps)),node("span","delivered bit/s"));
+ el("fileNote").textContent=num(r.forward_wire_bytes)+" B outgoing in "+sec(r.forward_s)+", plus "+sec(r.receipt_exchange_s)+" for the return leg. "+(kind==="repeat4k"?"DEFLATE shrinks the repeated text. The rate counts all 4,096 restored bytes.":snr==="10"?"Lower-order modulation needs two outgoing packets.":"Pseudorandom bytes leave little room to compress.");
+}
+el("data").onchange=files;files();
+function wide(condition){
+ const [snr,channel]=condition.split(":");
+ const rows=values.filter(x=>x.profile!=="hf"&&x.snr_db===+snr&&x.channel===channel);
+ const one=rows.filter(x=>x.scope==="one_way").sort((a,b)=>a.occupied_hz-b.occupied_hz);
+ const peak=one[one.length-1];
+ const line=node("div",undefined,"rail");
+ line.append(node("span","Width"),node("span","Single packet"),node("span","kB/s"),node("span","Confirmed kB/s"));
+ const body=el("wideRows");body.replaceChildren(line);
+ for(const point of one){
+   const confirmed=rows.find(x=>x.scope==="network"&&x.profile===point.profile);
+   const line=node("div",undefined,"rail"),track=node("div",undefined,"track"),bar=node("i");
+   const label=point.occupied_hz>=1000000?point.occupied_hz/1000000+" MHz":point.occupied_hz/1000+" kHz";
+   bar.style.width=100*point.packet_bps/peak.packet_bps+"%";
+   bar.title=num(point.packet_bps)+" bit/s · "+num(1000*point.seconds,2)+" ms";
+   track.append(bar);
+   line.append(node("span",label),track,node("span",num(point.packet_kB_s,1)),
+     node("span",confirmed?num(confirmed.payload_kB_s,1):"—",confirmed?"actual":"absent"));
+   body.append(line);
+ }
+ const confirmed=rows.find(x=>x.scope==="network"&&x.profile==="2m");
+ el("wideNote").textContent="At 2 MHz, one verified packet took "+num(peak.seconds*1000,2)+" ms. File delivery including a receipt took "+num(confirmed.seconds*1000,2)+" ms. No radio switching or link acknowledgments are modeled. A dash marks an untested combination.";
+}
+group("conditions",wide);
+wide("20:awgn");
+const sum=(key)=>sweep.rows.reduce((acc,r)=>acc+r[key],0);
+el("verification").textContent=num(sweep.rows.length)+" exchanges verified across "+sweep.summary.length+" settings";
+el("seeds").textContent="The comparison above uses seed "+cases.seed+" in "+cases.rows.length+" fixed cases. A second run used "+sweep.trials_per_point+" paired noise draws per setting, with "+num(sum("network_receipts"))+" destination receipts and "+sum("retries")+" retries. These controlled tests cannot predict on-air reliability.";
+table("sweepTable",["Confirmed delivery","+5 dB","+10 dB","+15 dB","+20 dB","+30 dB"],
+ [["hf","awgn","HF · 12 DMs · bit/s"],["1m","awgn","1 MHz · 8 KiB · kB/s"],["2m","awgn","2 MHz · 8 KiB · kB/s"],["1m","multipath","1 MHz · multipath · kB/s"],["2m","multipath","2 MHz · multipath · kB/s"]].map(([profile,channel,label])=>[label,...[5,10,15,20,30].map(snr=>{
+  const r=sweep.summary.find(x=>x.profile===profile&&x.channel===channel&&x.snr_db===snr);
+  return r ? (profile==="hf"?num(r.median_payload_bps):num(r.median_payload_kB_s,1)):"—";
+ })]));
+el("versions").textContent=Object.entries(cases.versions).map(([k,v])=>k+" "+v).join(" · ");
+el("download").onclick=()=>{
+ const link=document.createElement("a");
+ const url=URL.createObjectURL(new Blob([JSON.stringify(raw,null,2)],{type:"application/json"}));
+ link.href=url;link.download="fireball-measurements.json";link.click();
+ setTimeout(()=>URL.revokeObjectURL(url),10000);
+};
+</script>
+</body>
+</html>
