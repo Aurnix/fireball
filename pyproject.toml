@@ -21,6 +21,7 @@ Releases = "https://github.com/Aurnix/fireball/releases"
 
 [project.scripts]
 fireball = "hf_ai_modem.cli:main"
+fireball-hfbench = "hf_ai_modem.hfbench.__main__:main"
 
 [project.optional-dependencies]
 audio = [

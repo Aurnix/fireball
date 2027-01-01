@@ -1,5 +1,7 @@
 # Fireball
 
+**[2.7 kHz HF bench](docs/HF_BENCH.md)** measures uncompressed payload through a two-way PCM modem, including decoded receipts, switching, fades and retries. Run `python -m hf_ai_modem.hfbench trial --mode sc256 --channel skywave --snr 32` for a short simulation. The [results](docs/HF_RESULTS.md) distinguish scheduled throughput from paced file tests. Hardware measurements are still pending. Use the WAV tools or [receive-only listener](docs/HF_LISTEN.md) for an independent test. This experimental protocol leaves the normal Network and Direct modes unchanged.
+
 **[Fireball Network](NETWORK.md)** adds persistent callsign mail, direct messages, public channels, attachments and destination receipts. Start with two local stations, then try [resumable HF](NETWORK_RESUME.md), [wideband IQ](docs/WIDEBAND.md), a [folder courier](NODE.md) or a [trusted IP mailbox](NETWORK_SERVER.md). The Network guide includes a complete offline exercise, Skywave setup notes and benchmark commands. No L4 weights or mail account are required.
 
 **Experimental airtime branch** · [Fast controls, loss recovery and reproducible benchmarks](AIRTIME.md). Use `loopback --fast-control --no-l4 --json` to try the simulated link. Standard controls remain the default.
